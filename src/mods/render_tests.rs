@@ -263,9 +263,27 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
-                // file-open 快速打开弹窗通过 sh 返回 NUL 分隔的相对文件路径列表。
+                // file-open 快速打开弹窗通过 sh 返回 NUL 分隔的相对文件路径列表；large-project 夹具返回 8000 个文件用于压测单帧预算。
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open")) => {
-                    Some(json!({"code":0,"stdout":"README.md\u{0}src/main.rs\u{0}src/window/wakin_multi_window.rs\u{0}","stderr":""}))
+                    let target_root = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned));
+                    let stdout = if target_root.as_deref() == Some("/fixture/large-project") {
+                        let mut buf = String::with_capacity(420_000);
+                        buf.push_str("README.md\0src/window/wakin_multi_window.rs\0");
+                        for i in 0..7998 {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                buf,
+                                "service_{:02}/module_{:02}/src/main/java/BrandOrderController_{:04}.java\0",
+                                i % 20,
+                                (i / 20) % 25,
+                                i
+                            );
+                        }
+                        buf
+                    } else {
+                        "README.md\u{0}src/main.rs\u{0}src/window/wakin_multi_window.rs\u{0}".into()
+                    };
+                    Some(json!({"code":0,"stdout":stdout,"stderr":""}))
                 }
                 // file-open 校验手动输入路径是文件还是目录。
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open-stat")) => {
@@ -2426,4 +2444,53 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
         !calls4.borrow().effects.iter().any(|(name, args)| name == "run" && args.first() == Some(&json!("tab.new"))),
         "must not open folder as file preview"
     );
+}
+
+#[gpui::test]
+fn file_open_large_repo_filters_without_interrupt(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 模拟 8000 文件大仓库：验证索引、单字符高命中筛选、模糊子序列筛选与连续重绘均不触发 QuickJS interrupted。
+    let mut base_values = fixture(true, json!({ "overlay": "mod-file-open" }), updates("current", "current"));
+    base_values.insert(
+        "panes".into(),
+        json!([
+            {"pane": "p1", "terminal": "t1", "mod": null, "tab": "tb1", "title": "main", "name": null, "cwd": "/fixture/large-project", "focused": true, "zoomed": false, "movable": false}
+        ]),
+    );
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-file-open-large.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(base_values, calls.clone()))
+        .unwrap();
+    let root = staged.wrapper(
+        "mods/file-open",
+        "cx.timer.after(30, cx => { this.filter = 'a'; cx.notify(); }); cx.timer.after(60, cx => { this.filter = 'wmw'; cx.notify(); });",
+    );
+    let window = cx.add_window(|_, _| Empty);
+    let mut session = window
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // 推进时钟让 8000 条索引的分片 timer 完成，并触发两次筛选重绘（'a' 全量高命中 + 'wmw' 模糊子序列）。
+    for _ in 0..8 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    let tree = window
+        .update(cx, |_, window, cx| {
+            let tree = session.describe(window, cx).unwrap();
+            window.remove_window();
+            tree
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    assert!(!tree.contains("interrupted"), "unexpected QuickJS interrupt on 8000-file repo: {tree}");
+    assert!(tree.contains("8000 files"), "expected 8000 indexed files footer: {tree}");
+    assert!(tree.contains("wakin_multi_window.rs"), "expected fuzzy match result: {tree}");
 }

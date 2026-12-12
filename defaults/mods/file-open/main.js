@@ -24,8 +24,10 @@ import {
 const SHARED_PANES_KEY = "filePreview.panes";
 const SHARED_RECENT_FILES_KEY = "fileOpen.recent";
 const MAX_INDEXED_FILES = 8000;
+const INDEX_CHUNK_SIZE = 2000;
 const MAX_LIST_BYTES = 1048576;
 const MAX_SHOWN_MATCHES = 60;
+const MAX_TOP_BUFFER = MAX_SHOWN_MATCHES * 4;
 const MAX_RECENT_FILES = 20;
 
 // 与 files / file-preview 共用同一 VM 内的运行时注册表，保证跨入口打开同一文件严格去重。
@@ -243,20 +245,59 @@ function resolveContext() {
   };
 }
 
-function makeFileItem(rel) {
-  const cleanRel = rel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+function rootPrefixOf(root) {
+  const cleanRoot = normalizePath(root);
+  if (!cleanRoot) {
+    return "";
+  }
+  return cleanRoot === "/" ? "/" : `${cleanRoot}/`;
+}
+
+function makeFileItem(rel, rootPrefix = "") {
+  let cleanRel = String(rel ?? "");
+  if (cleanRel.indexOf("\\") >= 0) {
+    cleanRel = cleanRel.replace(/\\/g, "/");
+  }
+  while (cleanRel.startsWith("./")) {
+    cleanRel = cleanRel.slice(2);
+  }
+  while (cleanRel.startsWith("/")) {
+    cleanRel = cleanRel.slice(1);
+  }
   const slash = cleanRel.lastIndexOf("/");
   const name = slash >= 0 ? cleanRel.slice(slash + 1) : cleanRel;
   const dir = slash >= 0 ? cleanRel.slice(0, slash) : "";
-  const depth = dir ? dir.split("/").length : 0;
+  // 用原生 indexOf 统计目录深度，避免在 8000 个文件的索引循环里分配临时数组。
+  let depth = 0;
+  if (dir) {
+    depth = 1;
+    let p = dir.indexOf("/");
+    while (p >= 0) {
+      depth += 1;
+      p = dir.indexOf("/", p + 1);
+    }
+  }
+  const lowerRel = cleanRel.toLowerCase();
+  const lowerName = slash >= 0 ? lowerRel.slice(slash + 1) : lowerRel;
   return {
     rel: cleanRel,
-    lowerRel: cleanRel.toLowerCase(),
+    absPath: rootPrefix ? `${rootPrefix}${cleanRel}` : cleanRel,
+    lowerRel,
     name,
-    lowerName: name.toLowerCase(),
+    lowerName,
     dir,
     depth,
   };
+}
+
+function compareStrings(a, b) {
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
 }
 
 function isBoundary(text, idx) {
@@ -267,21 +308,26 @@ function isBoundary(text, idx) {
   return prev === "/" || prev === "_" || prev === "-" || prev === "." || prev === " ";
 }
 
+// 借助 QuickJS 原生 C 实现的 indexOf 跳跃匹配子序列，避免逐字符 JS 循环触发单帧超时中断。
 function subsequenceScore(token, text) {
-  let ti = 0;
+  const tLen = token.length;
+  let pos = 0;
+  let prevIdx = -2;
   let score = 0;
   let run = 0;
-  for (let i = 0; i < text.length && ti < token.length; i++) {
-    if (text[i] === token[ti]) {
-      score += 10 + (isBoundary(text, i) ? 14 : 0) + run * 8;
+  for (let ti = 0; ti < tLen; ti++) {
+    const idx = text.indexOf(token[ti], pos);
+    if (idx < 0) {
+      return -1;
+    }
+    if (idx === prevIdx + 1) {
       run += 1;
-      ti += 1;
     } else {
       run = 0;
     }
-  }
-  if (ti < token.length) {
-    return -1;
+    score += 10 + (isBoundary(text, idx) ? 14 : 0) + run * 8;
+    prevIdx = idx;
+    pos = idx + 1;
   }
   return score - Math.min(text.length, 120) * 0.1;
 }
@@ -289,34 +335,42 @@ function subsequenceScore(token, text) {
 // 多词模糊评分：优先命中文件名（完全匹配 > 前缀 > 连续子串 > 子序列），其次完整相对路径。
 function scoreFile(tokens, item) {
   let total = 0;
-  for (const token of tokens) {
-    if (item.lowerName === token) {
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const token = tokens[ti];
+    const lowerName = item.lowerName;
+    if (lowerName === token) {
       total += 500;
       continue;
     }
-    if (item.lowerName.startsWith(token)) {
-      total += 360 - Math.min(item.lowerName.length, 80);
+    if (lowerName.startsWith(token)) {
+      total += 360 - Math.min(lowerName.length, 80);
       continue;
     }
-    const namePos = item.lowerName.indexOf(token);
+    const namePos = lowerName.indexOf(token);
     if (namePos >= 0) {
-      total += 260 - namePos * 2 + (isBoundary(item.lowerName, namePos) ? 35 : 0);
+      total += 260 - namePos * 2 + (isBoundary(lowerName, namePos) ? 35 : 0);
       continue;
     }
-    const nameSub = subsequenceScore(token, item.lowerName);
-    if (nameSub >= 0) {
-      total += 160 + nameSub;
-      continue;
+    // 单字符查询若未命中 indexOf 则不可能命中子序列，直接跳过子序列计算。
+    if (token.length > 1) {
+      const nameSub = subsequenceScore(token, lowerName);
+      if (nameSub >= 0) {
+        total += 160 + nameSub;
+        continue;
+      }
     }
-    const relPos = item.lowerRel.indexOf(token);
+    const lowerRel = item.lowerRel;
+    const relPos = lowerRel.indexOf(token);
     if (relPos >= 0) {
-      total += 120 - Math.min(relPos, 80) + (isBoundary(item.lowerRel, relPos) ? 20 : 0);
+      total += 120 - Math.min(relPos, 80) + (isBoundary(lowerRel, relPos) ? 20 : 0);
       continue;
     }
-    const relSub = subsequenceScore(token, item.lowerRel);
-    if (relSub >= 0) {
-      total += 40 + relSub;
-      continue;
+    if (token.length > 1) {
+      const relSub = subsequenceScore(token, lowerRel);
+      if (relSub >= 0) {
+        total += 40 + relSub;
+        continue;
+      }
     }
     return -1;
   }
@@ -334,6 +388,10 @@ export default class FileOpen extends View {
     this.filter = "";
     this.at = 0;
     this.files = [];
+    this.fileAbsSet = new Set();
+    this.filesVersion = 0;
+    this.cachedRowsKey = null;
+    this.cachedRows = null;
     this.loading = false;
     this.truncated = false;
     this.picking = false;
@@ -424,23 +482,42 @@ export default class FileOpen extends View {
         if (this.closed) {
           return;
         }
+        const rootPrefix = rootPrefixOf(root);
         const seen = new Set();
+        const absSet = new Set();
         const items = [];
-        for (const rawRel of entries) {
-          const item = makeFileItem(rawRel);
+        const needYield = entries.length > INDEX_CHUNK_SIZE;
+        for (let i = 0; i < entries.length; i++) {
+          const rawRel = entries[i];
+          if (!rawRel) {
+            continue;
+          }
+          const item = makeFileItem(rawRel, rootPrefix);
           if (!item.rel || seen.has(item.rel)) {
             continue;
           }
           seen.add(item.rel);
+          absSet.add(item.absPath);
           items.push(item);
           if (items.length >= MAX_INDEXED_FILES) {
             truncated = true;
             break;
           }
+          // 超大仓库索引时按批让出主线程，避免一次性解析 8000 条路径触发 QuickJS 执行超时。
+          if (needYield && (i + 1) % INDEX_CHUNK_SIZE === 0) {
+            await new Promise((resolve) => cx.timer.after(1, resolve));
+            if (this.closed) {
+              return;
+            }
+          }
         }
-        // 默认空查询按浅层目录优先、字典序稳定排序，便于快速浏览项目顶层文件。
-        items.sort((a, b) => a.depth - b.depth || a.lowerRel.localeCompare(b.lowerRel));
+        // 默认空查询按浅层目录优先、字典序稳定排序，使用简单码点比较替代慢速 localeCompare。
+        items.sort((a, b) => a.depth - b.depth || compareStrings(a.lowerRel, b.lowerRel));
         this.files = items;
+        this.fileAbsSet = absSet;
+        this.filesVersion += 1;
+        this.cachedRowsKey = null;
+        this.cachedRows = null;
         this.truncated = truncated;
       } catch {
         // 索引失败时仍允许用户输入路径或点 Browse 选择文件，不阻塞弹窗使用。
@@ -677,8 +754,25 @@ export default class FileOpen extends View {
     const q = raw.toLowerCase();
     const openMap = this.openPreviewSet();
     const recentList = readRecentFiles().filter((r) => (r.on ?? null) === (this.on ?? null));
+
+    // 仅当筛选词、索引版本或已打开/最近文件列表变化时重新计算行，避免上下键导航与重绘重复全量打分。
+    let openSig = "";
+    for (const abs of openMap.keys()) {
+      openSig += `${abs}\0`;
+    }
+    let recentSig = "";
+    for (let i = 0; i < recentList.length; i++) {
+      recentSig += `${recentList[i].path}\0`;
+    }
+    const cacheKey = `${raw}\x01${this.filesVersion}\x01${this.truncated ? 1 : 0}\x01${openSig}\x01${recentSig}`;
+    if (this.cachedRowsKey === cacheKey && this.cachedRows !== null) {
+      return this.cachedRows;
+    }
+
     const recentRank = new Map();
-    recentList.forEach((r, idx) => recentRank.set(normalizePath(r.path), idx));
+    for (let i = 0; i < recentList.length; i++) {
+      recentRank.set(normalizePath(recentList[i].path), i);
+    }
 
     const out = [];
     const seenPaths = new Set();
@@ -743,8 +837,9 @@ export default class FileOpen extends View {
       }
 
       const workspaceFiles = [];
-      for (const item of this.files) {
-        const abs = joinUnder(this.root, item.rel);
+      for (let i = 0; i < this.files.length; i++) {
+        const item = this.files[i];
+        const abs = item.absPath;
         if (seenPaths.has(abs)) {
           continue;
         }
@@ -767,71 +862,76 @@ export default class FileOpen extends View {
         out.push({ kind: "head", label: `Workspace files (${suffix})` });
         out.push(...workspaceFiles);
       }
+      this.cachedRowsKey = cacheKey;
+      this.cachedRows = out;
       return out;
     }
 
-    // 4. 非空查询：对工作区文件 + 当前已打开/最近打开的跨目录文件统一模糊打分排序。
+    // 4. 非空查询：直接遍历预计算好的工作区文件 + 少量跨目录已打开/最近文件，用有界 Top-K 剪枝避免全量排序超时。
     const tokens = q.split(/\s+/).filter(Boolean);
-    const scored = [];
-    const candidateMap = new Map();
+    const compareMatch = (a, b) => b.score - a.score || compareStrings(a.lowerName, b.lowerName);
+    const top = [];
+    let minScore = -Infinity;
+    let totalMatches = 0;
 
-    for (const item of this.files) {
-      const abs = joinUnder(this.root, item.rel);
-      candidateMap.set(abs, {
-        absPath: abs,
-        item,
-        dirLabel: item.dir,
-      });
-    }
-    for (const [abs] of openMap) {
-      if (!candidateMap.has(abs)) {
-        const rel = tilde(abs);
-        candidateMap.set(abs, {
-          absPath: abs,
-          item: makeFileItem(rel),
-          dirLabel: tilde(parentDirOf(abs)),
-        });
-      }
-    }
-    for (const r of recentList) {
-      const abs = normalizePath(r.path);
-      if (!candidateMap.has(abs)) {
-        const rel = tilde(abs);
-        candidateMap.set(abs, {
-          absPath: abs,
-          item: makeFileItem(rel),
-          dirLabel: tilde(parentDirOf(abs)),
-        });
-      }
-    }
-
-    for (const cand of candidateMap.values()) {
-      let s = scoreFile(tokens, cand.item);
+    const consider = (absPath, item, dirLabel) => {
+      let s = scoreFile(tokens, item);
       if (s < 0) {
-        continue;
+        return;
       }
-      const isOpen = openMap.has(cand.absPath);
-      const recIdx = recentRank.get(cand.absPath);
+      const isOpen = openMap.has(absPath);
+      const recIdx = recentRank.get(absPath);
       if (isOpen) {
         s += 30;
       } else if (recIdx !== undefined) {
         s += Math.max(5, 20 - recIdx);
       }
-      scored.push({
+      totalMatches += 1;
+      if (top.length >= MAX_SHOWN_MATCHES && s < minScore) {
+        return;
+      }
+      top.push({
         score: s,
-        absPath: cand.absPath,
-        name: cand.item.name,
-        dir: cand.dirLabel,
+        absPath,
+        name: item.name,
+        lowerName: item.lowerName,
+        dir: dirLabel,
         badge: isOpen ? "Open" : recIdx !== undefined ? "Recent" : null,
         accentBadge: isOpen,
       });
+      if (top.length >= MAX_TOP_BUFFER) {
+        top.sort(compareMatch);
+        top.length = MAX_SHOWN_MATCHES;
+        minScore = top[MAX_SHOWN_MATCHES - 1].score;
+      }
+    };
+
+    for (let i = 0; i < this.files.length; i++) {
+      const item = this.files[i];
+      consider(item.absPath, item, item.dir);
     }
 
-    scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-    const shown = scored.slice(0, MAX_SHOWN_MATCHES);
-    if (shown.length) {
-      out.push({ kind: "head", label: `Matches (${scored.length})` });
-      for (const m of shown) {
+    const extraSeen = new Set();
+    for (const abs of openMap.keys()) {
+      if (!this.fileAbsSet.has(abs) && !extraSeen.has(abs)) {
+        extraSeen.add(abs);
+        consider(abs, makeFileItem(tilde(abs)), tilde(parentDirOf(abs)));
+      }
+    }
+    for (let i = 0; i < recentList.length; i++) {
+      const abs = normalizePath(recentList[i].path);
+      if (!this.fileAbsSet.has(abs) && !extraSeen.has(abs)) {
+        extraSeen.add(abs);
+        consider(abs, makeFileItem(tilde(abs)), tilde(parentDirOf(abs)));
+      }
+    }
+
+    top.sort(compareMatch);
+    const shownCount = Math.min(top.length, MAX_SHOWN_MATCHES);
+    if (shownCount > 0) {
+      out.push({ kind: "head", label: `Matches (${totalMatches})` });
+      for (let i = 0; i < shownCount; i++) {
+        const m = top[i];
         out.push({
           kind: "file",
           id: `match-${m.absPath}`,
@@ -843,6 +943,8 @@ export default class FileOpen extends View {
         });
       }
     }
+    this.cachedRowsKey = cacheKey;
+    this.cachedRows = out;
     return out;
   }
 
