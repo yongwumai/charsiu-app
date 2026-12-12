@@ -876,15 +876,18 @@ impl AppWindow {
             while let Ok(req) = requests.recv().await {
                 let req = match req {
                     Request::Control { cmd, reply } => {
-                        if let Some(path) = cmd.get("shot").and_then(Value::as_str) {
-                            if this.upgrade().is_none() {
+                        if let Some(path) = cmd.get("shot").and_then(Value::as_str).map(str::to_owned) {
+                            let Ok(forwarded) = this.update(cx, |this, _| this.route_or_apply_caller_context(cmd, reply)) else {
                                 break;
-                            }
+                            };
+                            let Some((_, reply)) = forwarded else {
+                                continue;
+                            };
                             (**cx).update(crate::terminal::flush_output_clock);
                             let body = match crate::control::save_shot(
                                 cx.window_handle(),
                                 cx,
-                                std::path::Path::new(path),
+                                std::path::Path::new(&path),
                             ) {
                                 Ok(()) => json!({ "path": path }),
                                 Err(error) => {
@@ -4940,6 +4943,9 @@ impl AppWindow {
             | Request::RefreshOpenSpaces
             | Request::SpaceClosed(_)) => self.handle_merdr_request(req, window, cx),
             Request::Control { cmd, reply } => {
+                let Some((cmd, reply)) = self.route_or_apply_caller_context(cmd, reply) else {
+                    return;
+                };
                 let mut reply = Some(reply);
                 let value = if let Some(name) = cmd.get("do").and_then(Value::as_str) {
                     let args = cmd.get("args").cloned().unwrap_or(Value::Null);

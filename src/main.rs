@@ -50,15 +50,19 @@ merdr: the Merdr desktop app (multi-window Herdr fork). With no arguments it ope
 Usage:
   merdr                            open the window
   merdr windows                    list open windows with their id, space and layout
-  merdr [--window <id>] ls         spaces, their tabs and terminals, in the open window
-  merdr [--window <id>] do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
+  merdr [--window <id>|--current] ls         spaces, their tabs and terminals, in the target window
+  merdr [--window <id>|--current] do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
   merdr feedback <text>            draft feedback for the person to review and send
   merdr commands                   every command, its arguments, what it does
-  merdr [--window <id>] status     what the window shows, and any errors
-  merdr [--window <id>] shot [file.png]        save the current window frame (default: herdr-shot.png)
+  merdr [--window <id>|--current] status     what the window shows, and any errors
+  merdr [--window <id>|--current] shot [file.png]        save the current window frame (default: herdr-shot.png)
   merdr check <mod folder>         load a mod once and report what's wrong
   merdr --skill                    Agent Skill: driving the window, and where hc fits
   merdr --version
+
+Inside a Merdr terminal (MERDR_ENV=1 or HC_TERMINAL_ID set), omitted --window/--pane targets
+automatically follow the calling terminal; pass --current to require that match strictly.
+AI agents controlling panes/tabs/spaces: run `merdr commands` or `merdr --skill`.
 
 The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
@@ -136,7 +140,7 @@ fn main() {
         herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
         return;
     }
-    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot" | "windows" | "--window")) {
+    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot" | "windows" | "--window" | "--current")) {
         std::process::exit(control::client(&args[1..]));
     }
     // Anything else from a shell answers in the shell; only a bare launch opens the window.

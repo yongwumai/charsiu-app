@@ -35,6 +35,7 @@ git config rerere.enabled true
 | 历史 Space 恢复/清理 | `space.reopen`、`space.forget`、`recentSpaces()` API 与多窗历史同步 | `src/window/merdr_reopen.rs`（主文件薄挂载：`src/window.rs`）、`src/model.rs`、`src/mods.rs`、`src/commands.rs`、`defaults/herdr.d.ts`、`api/herdr.d.ts` | 低-中 |
 | 侧栏文件树与快捷键 | 默认布局左侧常驻 `sidebar-files`、`Cmd+N` 绑定 `window.new`、Merdr 快捷键基线 | `defaults/layouts/main.json`、`defaults/keys*.json`、`src/keys/shipped/merdr-v1-*.json` | 低 |
 | 只读大页面文件预览 | 独立 `file-preview` Mod（一文件一 Tab + 去重、页内搜索、软换行、Markdown 切换、热刷新）及标签/标题栏适配 | `defaults/mods/file-preview/*`、`defaults/mods/files/main.js`、`defaults/mods/sheet-tabs/main.js`、`defaults/mods/sheet-pane/main.js`、`defaults/mods/tabs/main.js`、`defaults/mods/pane/main.js`、`defaults/mods/terminals-pane/main.js` | 低 |
+| AI Agent 窗格控制 | 终端注入 `MERDR_ENV=1`/`MERDR_CLI=merdr`/`TERM_PROGRAM_VERSION`、`merdr --current` 与 `$HC_TERMINAL_ID` 自动跨窗/跨 Pane 路由、标准 Agent Skill | `src/hc.rs`、`src/control.rs`、`src/window/merdr_multi_window.rs`、`skills/merdr/SKILL.md`（同步安装至 `~/.agents/skills/merdr/SKILL.md`） | 低 |
 | 构建签名与发布 | 独立 macOS 安装脚本、Developer ID 签名与公证 DMG 打包脚本、独立 GitHub Actions 发布流 | `scripts/install-macos-merdr`、`scripts/release-macos-merdr-dmg`、`.github/workflows/merdr-release.yml` | 极低（独立文件） |
 | 回归测试与维护工具 | 多窗/恢复/预览单测、上游同步辅助脚本、本文档 | `src/window/merdr_tests.rs`、`src/mods/window_router.rs`、`src/mods/render_tests.rs`、`scripts/files.test.ts`、`scripts/sync-upstream-merdr`、`docs/merdr-maintenance.md` | 极低（独立文件） |
 
@@ -74,7 +75,7 @@ git checkout master-merdr
 
 1. **`src/window.rs` 与 `src/window/merdr_*.rs` 终端创建与路由**：确认 `space.new`、跨 Space `tab.new`（含终端 Tab 与 Mod Tab）仍遵循 `space_per_window` 路由；确认 `src/window/merdr_reopen.rs` 中 `space.reopen` 使用的 `spawn` 路径正常编译运行。
 2. **`src/window.rs` 上游新增单窗测试**：Merdr 默认 `Person::default().space_per_window == true`，上游新增的测试如果直接在同一窗口反复 `space.select`，通常需要在测试初始化处补充 `this.person.space_per_window = false;`。
-3. **`src/control.rs`**：确认 `--window <id>` 路由与上游最新超时/命令逻辑同时保留。
+3. **`src/control.rs`**：确认 `--window <id>`、`--current`、`$HC_TERMINAL_ID` 自动路由与上游最新超时/命令逻辑同时保留。
 4. **`defaults/herdr.d.ts` 与 `api/herdr.d.ts`**：
    - 若上游更新了 `defaults/herdr.d.ts` 或 `api/herdr.d.ts`，合并后取双方并集，并执行以下命令刷新 `api/` 基线：
      ```bash

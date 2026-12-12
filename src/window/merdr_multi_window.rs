@@ -680,4 +680,74 @@ impl AppWindow {
             "title": self.desired_window_title(),
         })
     }
+
+    /// 供控制通道使用：按 `caller_terminal`（来自调用者终端的 `HC_TERMINAL_ID`）解析其归属窗口与 Pane。
+    /// 若归属窗口为进程内另一扇存活窗口，直接转发请求并返回 `None`；
+    /// 若就在当前窗口执行，则为省略目标参数的 `pane.*` / `tab.new` 命令补全调用者所在 `pane` / `space`。
+    pub(super) fn route_or_apply_caller_context(
+        &self,
+        mut cmd: Value,
+        reply: std::sync::mpsc::Sender<Value>,
+    ) -> Option<(Value, std::sync::mpsc::Sender<Value>)> {
+        let Some(tid) = cmd
+            .get("caller_terminal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Some((cmd, reply));
+        };
+        let strict = cmd.get("caller_strict").and_then(Value::as_bool).unwrap_or(false);
+        let Some(pane_id) = self.model.pane_of(&tid) else {
+            if strict {
+                let _ = reply.send(json!({
+                    "error": format!("current terminal {tid:?} is not in any Merdr pane"),
+                }));
+                return None;
+            }
+            return Some((cmd, reply));
+        };
+        let space_id = self.model.space_of(&pane_id).map(|s| s.id.clone());
+
+        // 未显式指定 `--window` 且尚未转发过时，优先路由到正在展示调用者 Space 的窗口。
+        if cmd.get("window").is_none()
+            && cmd.get("_routed").is_none()
+            && let Some(sid) = &space_id
+            && let Some(target_wid) = mods::window_for_space(sid)
+            && target_wid != self.window_id
+        {
+            if let Some(obj) = cmd.as_object_mut() {
+                obj.insert("_routed".into(), json!(true));
+            }
+            mods::request_window(target_wid, Request::Control { cmd, reply });
+            return None;
+        }
+
+        // 仅在调用方未显式传入 `pane`/`space` 时补全默认目标，绝不覆盖显式参数。
+        if let Some(raw_name) = cmd.get("do").and_then(Value::as_str).map(str::to_owned) {
+            let normalized = crate::keys::current(&raw_name);
+            let action = normalized.split_once(':').map_or(normalized.as_str(), |(a, _)| a);
+            let default_field = match action {
+                "pane.split" | "pane.close" | "pane.zoom" | "pane.rename" | "pane.resize" | "pane.swap" => {
+                    Some(("pane", pane_id))
+                }
+                "tab.new" => space_id.map(|sid| ("space", sid)),
+                _ => None,
+            };
+            if let Some((key, val)) = default_field
+                && let Some(obj) = cmd.as_object_mut()
+            {
+                let args = obj.entry("args").or_insert_with(|| json!({}));
+                if args.is_null() {
+                    *args = json!({});
+                }
+                if let Some(map) = args.as_object_mut()
+                    && map.get(key).is_none_or(Value::is_null)
+                {
+                    map.insert(key.into(), json!(val));
+                }
+            }
+        }
+        Some((cmd, reply))
+    }
 }

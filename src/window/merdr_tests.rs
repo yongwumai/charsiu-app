@@ -782,3 +782,150 @@ export default class RestoreProbe extends View {
         .collect();
     assert_eq!(saved_spaces, std::collections::HashSet::from(["s1".to_owned(), "s2".to_owned()]));
 }
+
+#[test]
+fn caller_terminal_routes_to_owning_window_and_pane() {
+    in_own_process("caller_terminal_flow");
+}
+
+#[gpui::test]
+fn caller_terminal_flow(cx: &mut gpui::TestAppContext) {
+    use crate::layout::{Axis, Content, Node};
+    use serde_json::json;
+    if !running_alone("caller_terminal_flow") {
+        return;
+    }
+    let probe = r#"
+import { View, div } from "gpui-kit";
+export default class CallerProbe extends View {
+  render() { return div(); }
+}
+"#;
+    let layout = json!({
+        "id": "root",
+        "type": "row",
+        "children": [
+            { "id": "probe", "type": "block", "content": { "mod": "caller-probe" } },
+            { "id": "main", "type": "block", "content": { "tab": "active" } }
+        ]
+    });
+    let (view1, cx) = open_window(cx, "caller-probe", probe, layout);
+
+    let ask = |window_id: u64, cmd: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::mods::request_window(window_id, crate::mods::Request::Control { cmd, reply: tx });
+        cx.run_until_parked();
+        rx.try_recv().unwrap()
+    };
+
+    let (win1_id, win2_id) = view1.update_in(cx, |this, window, cx| {
+        this.documents.entry(String::new()).or_default().available = true;
+        this.model.add_space("s1", "Alpha", "/alpha", super::Tab::new("t1", "one", "p1", "term1"));
+        let tab2 = super::Tab {
+            id: "t2".into(),
+            name: "two".into(),
+            root: Node::container(
+                "t2",
+                Axis::Row,
+                vec![
+                    Node::block("p2", Content::Terminal { terminal: "term2".into() }),
+                    Node::block("p3", Content::Terminal { terminal: "term3".into() }),
+                ],
+            ),
+            focused: Some("p3".into()),
+            before: Vec::new(),
+            zoomed: None,
+            settled: None,
+            rest: Default::default(),
+        };
+        this.model.add_space("s2", "Beta", "/beta", tab2);
+        this.model.active = Some("s1".into());
+        this.sync(window, cx);
+        let reply = this.run_as("window.new", json!({ "space": "s2" }), false, window, cx);
+        let win2_id = reply["window"].as_u64().unwrap();
+        (this.window_id, win2_id)
+    });
+    cx.run_until_parked();
+    // 离线测试中标记窗口 2 的本地文档槽位可用，确保结构修改命令可通过校验。
+    cx.update(|_, cx| {
+        for handle in cx.windows() {
+            if let Some(handle) = handle.downcast::<super::AppWindow>() {
+                let _ = handle.update(cx, |this, _, _| {
+                    if this.window_id == win2_id {
+                        this.documents.entry(String::new()).or_default().available = true;
+                    }
+                });
+            }
+        }
+    });
+
+    // 1. 即使请求先发到窗口 2，携带 caller_terminal=term1 仍应转发给窗口 1 并返回 s1 状态。
+    let status = ask(win2_id, json!({ "status": true, "caller_terminal": "term1" }), cx);
+    assert_eq!(status["window"], json!(win1_id));
+    assert_eq!(status["space"], json!("s1"));
+
+    // 2. 在窗口 2 上收到 caller_terminal=term1 的无参 pane.split（mod 面板），应转发给窗口 1 并切在 s1/p1 旁。
+    let split1 = ask(
+        win2_id,
+        json!({
+            "do": "pane.split",
+            "args": { "direction": "right", "mod": "caller-probe" },
+            "caller_terminal": "term1",
+        }),
+        cx,
+    );
+    assert!(split1.get("error").is_none(), "{split1}");
+    let new_pane_s1 = split1["pane"].as_str().unwrap().to_owned();
+    view1.update(cx, |this, _| {
+        assert_eq!(this.model.tab("t1").unwrap().root.panes().len(), 2);
+        assert!(this.model.tab("t1").unwrap().root.find(&new_pane_s1).is_some());
+        assert_eq!(this.model.tab("t2").unwrap().root.panes().len(), 2);
+    });
+
+    // 3. 在窗口 2 内焦点停留在 p3 时，以 caller_terminal=term2 执行 pane.rename（省略 pane），应精准重命名 p2 而非 p3。
+    let rename = ask(
+        win2_id,
+        json!({
+            "do": "pane.rename",
+            "args": { "name": "worker" },
+            "caller_terminal": "term2",
+        }),
+        cx,
+    );
+    assert!(rename.get("error").is_none(), "{rename}");
+    cx.update(|_, cx| {
+        for handle in cx.windows() {
+            if let Some(handle) = handle.downcast::<super::AppWindow>() {
+                let _ = handle.update(cx, |this, _, _| {
+                    if this.window_id == win2_id {
+                        let root = &this.model.tab("t2").unwrap().root;
+                        assert_eq!(root.find("p2").unwrap().title.as_deref(), Some("worker"));
+                        assert_eq!(root.find("p3").unwrap().title, None);
+                    }
+                });
+            }
+        }
+    });
+
+    // 4. 在窗口 2 上收到 caller_terminal=term1 的 tab.new（省略 space），应建在 s1 而非 s2。
+    let tab = ask(
+        win2_id,
+        json!({
+            "do": "tab.new",
+            "args": { "name": "dev", "mod": "caller-probe" },
+            "caller_terminal": "term1",
+        }),
+        cx,
+    );
+    assert_eq!(tab["space"], json!("s1"), "{tab}");
+
+    // 5. 未知终端地址：caller_strict=true 报错，非严格模式回退到目标窗口。
+    let strict_err = ask(
+        win2_id,
+        json!({ "status": true, "caller_terminal": "t_missing", "caller_strict": true }),
+        cx,
+    );
+    assert!(strict_err["error"].as_str().is_some_and(|e| e.contains("t_missing")), "{strict_err}");
+    let fallback = ask(win2_id, json!({ "status": true, "caller_terminal": "t_missing" }), cx);
+    assert_eq!(fallback["window"], json!(win2_id));
+}

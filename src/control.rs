@@ -115,17 +115,27 @@ fn raise_running_at(path: &std::path::Path) -> bool {
 }
 
 /// Parses CLI arguments into the control socket JSON payload plus the subcommand verb.
-fn parse_client_request(args: &[String]) -> Result<(Value, &str), String> {
-    let (target_window, rest) = if args.first().map(String::as_str) == Some("--window") {
-        let Some(raw) = args.get(1) else {
-            return Err("--window needs a numeric window id".into());
-        };
-        let Ok(id) = raw.parse::<u64>() else {
-            return Err(format!("invalid window id {raw:?}; expected a positive integer"));
-        };
-        (Some(id), &args[2..])
-    } else {
-        (None, args)
+/// When `--window` is omitted, attaches `caller_terminal` (from `HC_TERMINAL_ID`) so commands
+/// invoked inside a Merdr terminal automatically target their owning window and pane.
+fn parse_client_request<'a>(args: &'a [String], caller_terminal: Option<&str>) -> Result<(Value, &'a str), String> {
+    let caller_terminal = caller_terminal.filter(|s| !s.is_empty());
+    let (target_window, strict_caller, rest) = match args.first().map(String::as_str) {
+        Some("--window") => {
+            let Some(raw) = args.get(1) else {
+                return Err("--window needs a numeric window id".into());
+            };
+            let Ok(id) = raw.parse::<u64>() else {
+                return Err(format!("invalid window id {raw:?}; expected a positive integer"));
+            };
+            (Some(id), false, &args[2..])
+        }
+        Some("--current") => {
+            if caller_terminal.is_none() {
+                return Err("--current requires HC_TERMINAL_ID (not running inside a Merdr/Herdr terminal)".into());
+            }
+            (None, true, &args[1..])
+        }
+        _ => (None, false, args),
     };
     let mut cmd = match rest {
         [verb] if verb == "windows" => json!({ "windows": true }),
@@ -144,12 +154,17 @@ fn parse_client_request(args: &[String]) -> Result<(Value, &str), String> {
             let a = parse_args(tail)?;
             json!({ "do": command, "args": a })
         }
-        _ => return Err("usage: merdr [--window <id>] ls | merdr windows | merdr commands | merdr [--window <id>] status | merdr [--window <id>] shot [file.png] | merdr [--window <id>] do <command> [--arg value ... | json]".into()),
+        _ => return Err("usage: merdr [--window <id>|--current] ls | merdr windows | merdr commands | merdr [--window <id>|--current] status | merdr [--window <id>|--current] shot [file.png] | merdr [--window <id>|--current] do <command> [--arg value ... | json]".into()),
     };
-    if let Some(id) = target_window
-        && let Some(obj) = cmd.as_object_mut()
-    {
-        obj.insert("window".into(), json!(id));
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(id) = target_window {
+            obj.insert("window".into(), json!(id));
+        } else if rest[0] != "windows" && let Some(tid) = caller_terminal {
+            obj.insert("caller_terminal".into(), json!(tid));
+            if strict_caller {
+                obj.insert("caller_strict".into(), json!(true));
+            }
+        }
     }
     Ok((cmd, rest[0].as_str()))
 }
@@ -160,7 +175,8 @@ pub fn client(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
         return 0;
     }
-    let (cmd, verb) = match parse_client_request(args) {
+    let caller = std::env::var("HC_TERMINAL_ID").ok();
+    let (cmd, verb) = match parse_client_request(args, caller.as_deref()) {
         Ok(parsed) => parsed,
         Err(message) => return fail(&message),
     };
@@ -284,16 +300,27 @@ mod tests {
     #[test]
     fn client_request_parses_windows_and_window_target_flag() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-        assert_eq!(parse_client_request(&s(&["windows"])).unwrap(), (json!({ "windows": true }), "windows"));
+        assert_eq!(parse_client_request(&s(&["windows"]), None).unwrap(), (json!({ "windows": true }), "windows"));
         assert_eq!(
-            parse_client_request(&s(&["--window", "2", "status"])).unwrap(),
+            parse_client_request(&s(&["--window", "2", "status"]), None).unwrap(),
             (json!({ "status": true, "window": 2 }), "status")
         );
         assert_eq!(
-            parse_client_request(&s(&["--window", "3", "do", "window.new", "--space", "s2"])).unwrap(),
+            parse_client_request(&s(&["--window", "3", "do", "window.new", "--space", "s2"]), Some("t8")).unwrap(),
             (json!({ "do": "window.new", "args": { "space": "s2" }, "window": 3 }), "do")
         );
-        assert!(parse_client_request(&s(&["--window"])).is_err());
-        assert!(parse_client_request(&s(&["--window", "abc", "status"])).is_err());
+        assert_eq!(
+            parse_client_request(&s(&["do", "pane.split", "--direction", "right"]), Some("t8")).unwrap(),
+            (json!({ "do": "pane.split", "args": { "direction": "right" }, "caller_terminal": "t8" }), "do")
+        );
+        assert_eq!(
+            parse_client_request(&s(&["--current", "status"]), Some("t8")).unwrap(),
+            (json!({ "status": true, "caller_terminal": "t8", "caller_strict": true }), "status")
+        );
+        assert_eq!(parse_client_request(&s(&["windows"]), Some("t8")).unwrap(), (json!({ "windows": true }), "windows"));
+        assert!(parse_client_request(&s(&["--current", "status"]), None).is_err());
+        assert!(parse_client_request(&s(&["--current", "status"]), Some("")).is_err());
+        assert!(parse_client_request(&s(&["--window"]) , None).is_err());
+        assert!(parse_client_request(&s(&["--window", "abc", "status"]), None).is_err());
     }
 }

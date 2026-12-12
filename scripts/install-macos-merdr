@@ -66,6 +66,11 @@ fi
 
 # 仅维护 ~/.local/bin/merdr，不触碰上游 ~/.local/bin/herdr-app。
 ln -sfn "$app/Contents/MacOS/Merdr" "$HOME/.local/bin/merdr"
+# 同步更新全局 Agent Skill，确保 agy / Claude / Codex 随时掌握最新的 merdr 分屏与窗口控制命令。
+if [[ -f "skills/merdr/SKILL.md" ]]; then
+    mkdir -p "$HOME/.agents/skills/merdr"
+    cp "skills/merdr/SKILL.md" "$HOME/.agents/skills/merdr/SKILL.md"
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 
 echo "Installed $app (sign: $sign_summary, CLI: $HOME/.local/bin/merdr, config: $HOME/.config/merdr-app)."
