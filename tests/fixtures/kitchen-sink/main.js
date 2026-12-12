@@ -107,6 +107,7 @@ import {
   run,
   machines,
   spaces,
+  recentSpaces,
   agents,
   panes,
   setAgentOrder,
@@ -435,6 +436,7 @@ export default class KitchenSink extends View {
     run("space.next");
     void machines();
     void spaces();
+    void recentSpaces();
     void agents();
     void panes();
     setAgentOrder(["t1"]);

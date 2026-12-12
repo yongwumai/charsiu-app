@@ -1,0 +1,187 @@
+#!/bin/bash
+set -euo pipefail
+
+# Merdr 上游同步辅助脚本：检查 upstream/master 与发布标签、安全快进只读 master 镜像、
+# 以及在非 master 分支发起 --no-commit 合并（不自动 commit 或 push）。
+
+usage() {
+  cat <<'EOF'
+用法:
+  ./scripts/sync-upstream-merdr [--status]
+      拉取 upstream 与 origin，展示 master 是否可快进、未合并的上游 Release 标签与提交列表。
+
+  ./scripts/sync-upstream-merdr --sync-master
+      拉取 upstream 并快进本地只读 master 分支到 upstream/master（若本地 master 有分叉则拒绝）。
+
+  ./scripts/sync-upstream-merdr --merge <ref>
+      在当前非 master 分支上执行 `git merge --no-commit <ref>`（如 `--merge v0.1.22` 或 `--merge master`），
+      由人工或 Agent 核对冲突与测试后再手动提交。
+
+  ./scripts/sync-upstream-merdr -h | --help
+      显示此帮助信息。
+EOF
+}
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
+
+mode="status"
+merge_ref=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --status)
+      mode="status"
+      shift
+      ;;
+    --sync-master)
+      mode="sync-master"
+      shift
+      ;;
+    --merge)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "错误: --merge 需要指定目标引用（例如 v0.1.22 或 master）" >&2
+        exit 1
+      fi
+      mode="merge"
+      merge_ref="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "错误: 未知参数 '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+ensure_remote() {
+  if ! git remote get-url "$1" >/dev/null 2>&1; then
+    echo "错误: 缺少 git remote '$1'。请先配置 upstream（https://github.com/herdrdev/herdr-app.git）。" >&2
+    exit 1
+  fi
+}
+
+check_rerere_hint() {
+  local enabled
+  enabled="$(git config --get rerere.enabled 2>/dev/null || true)"
+  if [[ "$enabled" != "true" ]]; then
+    echo "提示: 建议开启冲突复用记忆：git config rerere.enabled true"
+  fi
+}
+
+ensure_remote upstream
+
+case "$mode" in
+  status)
+    echo "==> 拉取 upstream（含标签）..."
+    git fetch upstream --tags
+    if git remote get-url origin >/dev/null 2>&1; then
+      echo "==> 拉取 origin..."
+      git fetch origin
+    fi
+
+    current_branch="$(git rev-parse --abbrev-ref HEAD)"
+    echo
+    echo "当前分支: ${current_branch} ($(git rev-parse --short HEAD))"
+
+    if git show-ref --verify --quiet refs/heads/master; then
+      if git merge-base --is-ancestor master upstream/master; then
+        behind="$(git rev-list --count master..upstream/master)"
+        echo "本地 master 镜像: 落后 upstream/master ${behind} 个提交（可安全快进）"
+      else
+        echo "警告: 本地 master 与 upstream/master 存在分叉！请勿在 master 提交 Merdr 改动。"
+      fi
+    else
+      echo "本地尚无 master 分支（可运行 --sync-master 创建镜像）。"
+    fi
+
+    echo
+    echo "上游尚未合入当前分支的 v* 发布标签（最新 10 个）:"
+    unmerged_tags="$(git tag --list 'v*' --no-merged HEAD --sort=-version:refname | head -n 10 || true)"
+    if [[ -n "$unmerged_tags" ]]; then
+      echo "$unmerged_tags" | sed 's/^/  - /'
+    else
+      echo "  (无)"
+    fi
+
+    incoming_count="$(git rev-list --count HEAD..upstream/master)"
+    echo
+    echo "upstream/master 尚未合入当前分支的提交数: ${incoming_count}"
+    if [[ "$incoming_count" -gt 0 ]]; then
+      git log --oneline -n 20 HEAD..upstream/master
+      if [[ "$incoming_count" -gt 20 ]]; then
+        echo "  ... 共 ${incoming_count} 条，仅展示最新 20 条"
+      fi
+    fi
+
+    echo
+    check_rerere_hint
+    ;;
+
+  sync-master)
+    echo "==> 拉取 upstream/master（含标签）..."
+    git fetch upstream --tags
+
+    current_branch="$(git rev-parse --abbrev-ref HEAD)"
+    if git show-ref --verify --quiet refs/heads/master; then
+      if ! git merge-base --is-ancestor master upstream/master; then
+        echo "错误: 本地 master 不是 upstream/master 的祖先，拒绝覆盖。请先检查 master 差异。" >&2
+        exit 1
+      fi
+    fi
+
+    if [[ "$current_branch" == "master" ]]; then
+      git merge --ff-only upstream/master
+    else
+      git fetch upstream master:master
+    fi
+
+    echo "已将本地 master 快进至 upstream/master ($(git rev-parse --short master))。"
+    echo "如需同步 GitHub 远端镜像，请执行: git push origin master"
+    ;;
+
+  merge)
+    current_branch="$(git rev-parse --abbrev-ref HEAD)"
+    if [[ "$current_branch" == "master" ]]; then
+      echo "错误: 当前位于只读镜像分支 master，请先切换到 master-merdr 或功能分支再合并。" >&2
+      exit 1
+    fi
+
+    if [[ -n "$(git status --porcelain)" ]]; then
+      echo "错误: 工作区存在未提交改动，请先提交或暂存后再同步上游。" >&2
+      exit 1
+    fi
+
+    if ! git rev-parse --verify --quiet "${merge_ref}^{commit}" >/dev/null; then
+      echo "==> 本地未找到引用 '${merge_ref}'，尝试拉取 upstream..."
+      git fetch upstream --tags
+      if ! git rev-parse --verify --quiet "${merge_ref}^{commit}" >/dev/null; then
+        echo "错误: 找不到可合并的引用 '${merge_ref}'。" >&2
+        exit 1
+      fi
+    fi
+
+    check_rerere_hint
+    echo "==> 在分支 '${current_branch}' 上合并 '${merge_ref}'（--no-commit）..."
+    if git merge --no-commit "$merge_ref"; then
+      echo
+      echo "自动合并无文本冲突（尚未提交）。请按以下清单校验后再 commit："
+    else
+      echo
+      echo "合并存在冲突，请解决冲突后按以下清单校验再 commit："
+    fi
+    cat <<'EOF'
+  1. git diff --check
+  2. 核对 docs/merdr-maintenance.md 第 3 节语义复核清单（window.rs / control.rs / api_lock / 单窗测试）
+  3. 如 defaults/herdr.d.ts 有新增声明，运行:
+     cargo test --locked -p herdr-app --test api_lock update_api_baseline -- --ignored --nocapture
+  4. cargo test --locked -p herdr-app
+  5. 全部通过后执行 git commit 提交本次合并
+EOF
+    ;;
+esac
