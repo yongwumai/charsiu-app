@@ -1,5 +1,5 @@
-// 只读大页面文件预览 Mod：作为主工作区独立 Tab（Pane）展示文本/代码/Markdown 文件。
-import { View, div, svg } from "gpui-kit";
+// 只读大页面文件预览 Mod：作为主工作区独立 Tab（Pane）展示文本/代码/Markdown/图片文件。
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView } from "gpui-base";
 import {
   spaces,
@@ -15,6 +15,7 @@ import {
   shared,
   setShared,
   home,
+  appHome,
   checking,
   nextCommand,
 } from "herdr";
@@ -22,15 +23,22 @@ import {
 const MAX_DISPLAY_CHARS = 400000;
 const MAX_SEARCH_MATCHES = 5000;
 const MAX_RENDERED_MD_CHARS = 150000;
+const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+const IMAGE_CACHE_SUBDIR = "data/file-preview";
+const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
+const IMAGE_BG_MODES = ["auto", "dark", "light"];
 const SHARED_PANES_KEY = "filePreview.panes";
 const SHARED_WRAP_KEY = "filePreview.softWrap";
 const SHARED_MD_MODE_KEY = "filePreview.markdownMode";
+const SHARED_SVG_MODE_KEY = "filePreview.svgMode";
+const SHARED_IMG_BG_KEY = "filePreview.imageBg";
 
 // 与 files / sheet-tabs / sheet-pane 共享的运行时注册表，用于同一 VM 内的快速去重与状态同步。
 const registry = (globalThis[Symbol.for("mumi.filePreview.v1")] ??= {
   live: new Map(),
   pending: [],
   lastFolder: new Map(),
+  nextImageId: 1,
 });
 
 // 补充 syntect 默认语法集未直接覆盖的常见扩展名映射。
@@ -79,6 +87,92 @@ const SPECIAL_NAMES = {
 };
 
 const MARKDOWN_EXTS = new Set(["md", "markdown", "mdx"]);
+const IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "svg",
+  "bmp",
+  "tif",
+  "tiff",
+  "ico",
+  "qoi",
+  "tga",
+]);
+
+// 本地图片暂存脚本：单次 shell 校验文件存在与 16 MiB 上限、比对 size:mtime 防闪烁、
+// 在 appHome/data/file-preview 下建立版本号软链（失败回退复制）并探测像素宽高。
+const UNIX_IMAGE_STAGE_SCRIPT = [
+  'src="$1"; dir="$2"; name="$3"; prev="$4"; prev_stamp="$5"; is_svg="$6"; limit="$7"',
+  'if [ -d "$src" ]; then printf "ERR\\tdirectory\\n"; exit 0; fi',
+  'if [ ! -e "$src" ]; then printf "ERR\\tmissing\\n"; exit 0; fi',
+  'if [ ! -r "$src" ]; then printf "ERR\\tunreadable\\n"; exit 0; fi',
+  'meta=$(stat -f "%z %m" "$src" 2>/dev/null || stat -c "%s %Y" "$src" 2>/dev/null || printf "%s 0" "$(wc -c < "$src" | tr -d " ")")',
+  'size=$(printf "%s" "$meta" | awk "{print \\$1}")',
+  'mtime=$(printf "%s" "$meta" | awk "{print \\$2}")',
+  'if [ -z "$size" ] || [ "$size" -eq 0 ] 2>/dev/null; then printf "ERR\\tempty\\n"; exit 0; fi',
+  'if [ "$size" -gt "$limit" ] 2>/dev/null; then printf "ERR\\ttoo_large\\t%s\\n" "$size"; exit 0; fi',
+  'stamp="${size}:${mtime}"',
+  'if [ -n "$prev_stamp" ] && [ "$prev_stamp" = "$stamp" ] && [ -n "$prev" ] && [ -e "$dir/$prev" ]; then printf "UNCHANGED\\t%s\\t%s\\n" "$size" "$mtime"; exit 0; fi',
+  'mkdir -p "$dir" || { printf "ERR\\tstage_failed\\n"; exit 0; }',
+  'if [ -n "$prev" ] && [ "$prev" != "$name" ]; then rm -f "$dir/$prev"; fi',
+  'ln -sf "$src" "$dir/$name" 2>/dev/null || cp -f "$src" "$dir/$name" 2>/dev/null || { printf "ERR\\tstage_failed\\n"; exit 0; }',
+  'w=0; h=0',
+  'if [ "$is_svg" != "1" ]; then',
+  '  if command -v sips >/dev/null 2>&1; then',
+  '    dims=$(sips -g pixelWidth -g pixelHeight "$src" 2>/dev/null | awk "/pixelWidth:/{w=\\$2} /pixelHeight:/{h=\\$2} END{printf \\"%d %d\\", w+0, h+0}")',
+  '    w=$(printf "%s" "$dims" | awk "{print \\$1}")',
+  '    h=$(printf "%s" "$dims" | awk "{print \\$2}")',
+  '  elif command -v identify >/dev/null 2>&1; then',
+  '    dims=$(identify -format "%w %h" "${src}[0]" 2>/dev/null)',
+  '    w=$(printf "%s" "$dims" | awk "{print \\$1+0}")',
+  '    h=$(printf "%s" "$dims" | awk "{print \\$2+0}")',
+  '  fi',
+  'fi',
+  'printf "OK\\t%s\\t%s\\t%s\\t%s\\n" "$size" "$mtime" "$w" "$h"',
+].join("\n");
+
+// 远端图片元信息校验脚本：在目标机器上检查存在性、大小上限与修改时间戳。
+const UNIX_REMOTE_IMAGE_STAT_SCRIPT = [
+  'src="$1"; prev_stamp="$2"; limit="$3"',
+  'if [ -d "$src" ]; then printf "ERR\\tdirectory\\n"; exit 0; fi',
+  'if [ ! -e "$src" ]; then printf "ERR\\tmissing\\n"; exit 0; fi',
+  'if [ ! -r "$src" ]; then printf "ERR\\tunreadable\\n"; exit 0; fi',
+  'meta=$(stat -f "%z %m" "$src" 2>/dev/null || stat -c "%s %Y" "$src" 2>/dev/null || printf "%s 0" "$(wc -c < "$src" | tr -d " ")")',
+  'size=$(printf "%s" "$meta" | awk "{print \\$1}")',
+  'mtime=$(printf "%s" "$meta" | awk "{print \\$2}")',
+  'if [ -z "$size" ] || [ "$size" -eq 0 ] 2>/dev/null; then printf "ERR\\tempty\\n"; exit 0; fi',
+  'if [ "$size" -gt "$limit" ] 2>/dev/null; then printf "ERR\\ttoo_large\\t%s\\n" "$size"; exit 0; fi',
+  'stamp="${size}:${mtime}"',
+  'if [ -n "$prev_stamp" ] && [ "$prev_stamp" = "$stamp" ]; then printf "UNCHANGED\\t%s\\t%s\\n" "$size" "$mtime"; exit 0; fi',
+  'printf "OK\\t%s\\t%s\\n" "$size" "$mtime"',
+].join("\n");
+
+// 远端图片拉取落盘脚本：在本地经 hc exec 流式传输 base64 并解码写入缓存目录，规避 JS 内存和 1 MiB 文本写入限制。
+const UNIX_REMOTE_IMAGE_FETCH_SCRIPT = [
+  'machine="$1"; src="$2"; dir="$3"; name="$4"; prev="$5"; is_svg="$6"',
+  'mkdir -p "$dir" || { printf "ERR\\tstage_failed\\n"; exit 0; }',
+  'tmp="$dir/.tmp-$name"',
+  '(hc exec --on "$machine" -- sh -c \'base64 < "$1"\' _ "$src" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null)) > "$tmp"',
+  'if [ ! -s "$tmp" ]; then rm -f "$tmp"; printf "ERR\\tstage_failed\\n"; exit 0; fi',
+  'mv -f "$tmp" "$dir/$name" || { rm -f "$tmp"; printf "ERR\\tstage_failed\\n"; exit 0; }',
+  'if [ -n "$prev" ] && [ "$prev" != "$name" ]; then rm -f "$dir/$prev"; fi',
+  'w=0; h=0',
+  'if [ "$is_svg" != "1" ]; then',
+  '  if command -v sips >/dev/null 2>&1; then',
+  '    dims=$(sips -g pixelWidth -g pixelHeight "$dir/$name" 2>/dev/null | awk "/pixelWidth:/{w=\\$2} /pixelHeight:/{h=\\$2} END{printf \\"%d %d\\", w+0, h+0}")',
+  '    w=$(printf "%s" "$dims" | awk "{print \\$1}")',
+  '    h=$(printf "%s" "$dims" | awk "{print \\$2}")',
+  '  elif command -v identify >/dev/null 2>&1; then',
+  '    dims=$(identify -format "%w %h" "$dir/${name}[0]" 2>/dev/null)',
+  '    w=$(printf "%s" "$dims" | awk "{print \\$1+0}")',
+  '    h=$(printf "%s" "$dims" | awk "{print \\$2+0}")',
+  '  fi',
+  'fi',
+  'printf "OK\\t%s\\t%s\\n" "$w" "$h"',
+].join("\n");
 
 function fileNameOf(path) {
   if (!path) {
@@ -138,6 +232,36 @@ function languageLabel(path) {
 
 function isMarkdownFile(path) {
   return MARKDOWN_EXTS.has(extensionOf(path));
+}
+
+function isImageFile(path) {
+  return IMAGE_EXTS.has(extensionOf(path));
+}
+
+function isSvgFile(path) {
+  return extensionOf(path) === "svg";
+}
+
+function imageErrorMessage(reason, rawSize) {
+  if (reason === "missing") {
+    return "This file is no longer available";
+  }
+  if (reason === "directory") {
+    return "That path is a folder, not an image";
+  }
+  if (reason === "empty") {
+    return "Image file is empty";
+  }
+  if (reason === "too_large") {
+    const bytes = Number(rawSize) || 0;
+    return bytes > 0
+      ? `Image is too large to preview (${formatSize(bytes)} > ${formatSize(MAX_IMAGE_BYTES)})`
+      : `Image exceeds the ${formatSize(MAX_IMAGE_BYTES)} preview limit`;
+  }
+  if (reason === "unreadable") {
+    return "Cannot read this image file (permission denied)";
+  }
+  return "Cannot preview this image file";
 }
 
 function countLines(text) {
@@ -274,6 +398,21 @@ export default class FilePreview extends View {
     this.softWrap = shared(SHARED_WRAP_KEY) === true;
     this.isMarkdown = isMarkdownFile(this.path);
     this.mdMode = this.isMarkdown && shared(SHARED_MD_MODE_KEY) === "rendered" ? "rendered" : "source";
+    this.isImage = isImageFile(this.path);
+    this.isSvg = isSvgFile(this.path);
+    this.svgMode = this.isSvg && shared(SHARED_SVG_MODE_KEY) === "source" ? "source" : "preview";
+
+    this.imageInstanceId = (registry.nextImageId = (registry.nextImageId ?? 0) + 1);
+    this.imageAssetPath = null;
+    this.imageCacheFile = null;
+    this.imageStamp = null;
+    this.imageWidth = 0;
+    this.imageHeight = 0;
+    this.imageBytes = 0;
+    this.zoomMode = "fit";
+    this.zoomScale = 1;
+    const savedBg = shared(SHARED_IMG_BG_KEY);
+    this.imageBg = IMAGE_BG_MODES.includes(savedBg) ? savedBg : "auto";
 
     this.searchOpen = false;
     this.searchQuery = "";
@@ -310,7 +449,7 @@ export default class FilePreview extends View {
           if (cmd === "focus") {
             if (this.searchOpen) {
               this.searchInput.focus();
-            } else if (this.code && this.mdMode !== "rendered") {
+            } else if (!this.showingImage() && this.code && this.mdMode !== "rendered") {
               this.code.focus();
             } else {
               this.handle.focus();
@@ -377,11 +516,21 @@ export default class FilePreview extends View {
     this.code = null;
     this.searchInput?.release();
     this.searchInput = null;
+    // 关闭图片预览 Tab 时顺手清理对应的软链/临时缓存，避免在 data/file-preview 下累积过期文件。
+    if (this.imageCacheFile && !checking()) {
+      const cachePath = `${appHome()}/${IMAGE_CACHE_SUBDIR}/${this.imageCacheFile}`;
+      this.imageCacheFile = null;
+      exec("rm", ["-f", cachePath]).catch(() => {});
+    }
     // 只移除内存态实时映射，不清理持久化 shared("filePreview.panes")，
     // 否则应用正常退出触发 close() 时会清空重启恢复去重所需的映射。
     if (this.paneId) {
       registry.live.delete(this.paneId);
     }
+  }
+
+  showingImage() {
+    return this.isImage && (!this.isSvg || this.svgMode === "preview");
   }
 
   // 解析当前实例对应的 paneId/tabId，并同步到内存注册表与持久化 shared 存储，
@@ -509,6 +658,180 @@ export default class FilePreview extends View {
     if (!this.path) {
       return;
     }
+    if (this.showingImage()) {
+      this.loadImageFile(cx, silent, fromInit);
+      return;
+    }
+    this.loadTextFile(cx, silent, fromInit);
+  }
+
+  loadImageFile(cx, silent, fromInit = false) {
+    const seq = ++this.loadSeq;
+    const targetPath = this.path;
+    const on = this.on;
+    const ext = extensionOf(targetPath) || "png";
+    const cacheDir = `${appHome()}/${IMAGE_CACHE_SUBDIR}`;
+    const cacheName = `img-${this.imageInstanceId}-${seq}.${ext}`;
+    const prevName = this.imageCacheFile ?? "";
+    const prevStamp = silent ? (this.imageStamp ?? "") : "";
+    const isSvgFlag = this.isSvg ? "1" : "0";
+    if (!silent) {
+      this.loading = true;
+      this.error = null;
+      if (!fromInit) {
+        cx.notify();
+      }
+    }
+    cx.spawn(async (cx) => {
+      try {
+        let size = 0;
+        let mtime = "0";
+        let width = 0;
+        let height = 0;
+        let unchanged = false;
+
+        if (!on) {
+          const res = await exec(
+            "sh",
+            [
+              "-c",
+              UNIX_IMAGE_STAGE_SCRIPT,
+              "file-preview-image",
+              targetPath,
+              cacheDir,
+              cacheName,
+              prevName,
+              prevStamp,
+              isSvgFlag,
+              String(MAX_IMAGE_BYTES),
+            ],
+            { timeout: 10000 },
+          );
+          if (this.closed || seq !== this.loadSeq) {
+            return;
+          }
+          const parts = (res.stdout ?? "").trim().split("\t");
+          if (res.code !== 0 || parts.length === 0) {
+            this.imageAssetPath = null;
+            this.error = "Cannot preview this image file";
+            return;
+          }
+          if (parts[0] === "ERR") {
+            this.imageAssetPath = null;
+            this.error = imageErrorMessage(parts[1], parts[2]);
+            return;
+          }
+          if (parts[0] === "UNCHANGED") {
+            unchanged = true;
+            size = Number(parts[1]) || this.imageBytes;
+            mtime = parts[2] ?? "0";
+          } else if (parts[0] === "OK") {
+            size = Number(parts[1]) || 0;
+            mtime = parts[2] ?? "0";
+            width = Number(parts[3]) || 0;
+            height = Number(parts[4]) || 0;
+          } else {
+            this.imageAssetPath = null;
+            this.error = "Cannot preview this image file";
+            return;
+          }
+        } else {
+          const statRes = await exec(
+            "sh",
+            [
+              "-c",
+              UNIX_REMOTE_IMAGE_STAT_SCRIPT,
+              "file-preview-image-remote-stat",
+              targetPath,
+              prevStamp,
+              String(MAX_IMAGE_BYTES),
+            ],
+            { on, timeout: 10000 },
+          );
+          if (this.closed || seq !== this.loadSeq) {
+            return;
+          }
+          const statParts = (statRes.stdout ?? "").trim().split("\t");
+          if (statRes.code !== 0 || statParts.length === 0) {
+            this.imageAssetPath = null;
+            this.error = "Cannot preview remote image file";
+            return;
+          }
+          if (statParts[0] === "ERR") {
+            this.imageAssetPath = null;
+            this.error = imageErrorMessage(statParts[1], statParts[2]);
+            return;
+          }
+          if (statParts[0] === "UNCHANGED" && this.imageAssetPath) {
+            unchanged = true;
+            size = Number(statParts[1]) || this.imageBytes;
+            mtime = statParts[2] ?? "0";
+          } else if (statParts[0] === "OK") {
+            size = Number(statParts[1]) || 0;
+            mtime = statParts[2] ?? "0";
+            const fetchRes = await exec(
+              "sh",
+              [
+                "-c",
+                UNIX_REMOTE_IMAGE_FETCH_SCRIPT,
+                "file-preview-image-remote-fetch",
+                on,
+                targetPath,
+                cacheDir,
+                cacheName,
+                prevName,
+                isSvgFlag,
+              ],
+              { timeout: 25000 },
+            );
+            if (this.closed || seq !== this.loadSeq) {
+              return;
+            }
+            const fetchParts = (fetchRes.stdout ?? "").trim().split("\t");
+            if (fetchRes.code !== 0 || fetchParts[0] !== "OK") {
+              this.imageAssetPath = null;
+              this.error = "Cannot fetch remote image file";
+              return;
+            }
+            width = Number(fetchParts[1]) || 0;
+            height = Number(fetchParts[2]) || 0;
+          } else {
+            this.imageAssetPath = null;
+            this.error = "Cannot preview remote image file";
+            return;
+          }
+        }
+
+        this.lastLoadAt = Date.now();
+        this.error = null;
+        if (unchanged && this.imageAssetPath) {
+          return;
+        }
+        const hadImage = Boolean(this.imageAssetPath);
+        this.imageCacheFile = cacheName;
+        this.imageAssetPath = `${IMAGE_CACHE_SUBDIR}/${cacheName}`;
+        this.imageStamp = `${size}:${mtime}`;
+        this.imageBytes = size;
+        this.imageWidth = width;
+        this.imageHeight = height;
+        if (silent && hadImage) {
+          this.updatedAt = Date.now();
+        }
+      } catch {
+        if (!this.closed && seq === this.loadSeq) {
+          this.imageAssetPath = null;
+          this.error = "Cannot preview this image file";
+        }
+      } finally {
+        if (!this.closed && seq === this.loadSeq) {
+          this.loading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  loadTextFile(cx, silent, fromInit = false) {
     const seq = ++this.loadSeq;
     const targetPath = this.path;
     const on = this.on;
@@ -594,6 +917,22 @@ export default class FilePreview extends View {
   }
 
   openSearch(cx) {
+    // 光栅图片不支持文本搜索；SVG 在图像预览模式下按 Cmd+F 自动切到源码模式并加载文本后打开搜索。
+    if (this.isImage && !this.isSvg) {
+      return;
+    }
+    if (this.isSvg && this.svgMode === "preview") {
+      this.setSvgMode("source", cx);
+      this.searchOpen = true;
+      this.searchInput.focus();
+      cx.timer.after(20, () => {
+        if (!this.closed && this.searchOpen) {
+          this.searchInput?.focus();
+        }
+      });
+      cx.notify();
+      return;
+    }
     if (!this.code) {
       return;
     }
@@ -697,6 +1036,84 @@ export default class FilePreview extends View {
     cx.notify();
   }
 
+  setSvgMode(mode, cx) {
+    if (!this.isSvg || this.svgMode === mode) {
+      return;
+    }
+    this.svgMode = mode;
+    if (mode === "preview" && this.searchOpen) {
+      this.searchOpen = false;
+    }
+    if (!checking()) {
+      setShared(SHARED_SVG_MODE_KEY, mode);
+    }
+    if (mode === "source" && !this.code) {
+      this.loadTextFile(cx, false);
+      return;
+    }
+    if (mode === "preview" && !this.imageAssetPath) {
+      this.loadImageFile(cx, false);
+      return;
+    }
+    cx.notify();
+  }
+
+  stepZoom(delta, cx) {
+    if (!this.showingImage()) {
+      return;
+    }
+    const current = this.zoomMode === "fit" ? 1 : this.zoomScale;
+    let next = current;
+    if (delta > 0) {
+      next = ZOOM_STEPS.find((z) => z > current + 0.001) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1];
+    } else {
+      for (let i = ZOOM_STEPS.length - 1; i >= 0; i--) {
+        if (ZOOM_STEPS[i] < current - 0.001) {
+          next = ZOOM_STEPS[i];
+          break;
+        }
+      }
+    }
+    this.zoomMode = "scale";
+    this.zoomScale = next;
+    cx.notify();
+  }
+
+  setZoomFit(cx) {
+    if (!this.showingImage()) {
+      return;
+    }
+    this.zoomMode = "fit";
+    this.zoomScale = 1;
+    cx.notify();
+  }
+
+  toggleZoomFitOrActual(cx) {
+    if (!this.showingImage()) {
+      return;
+    }
+    if (this.zoomMode === "fit") {
+      this.zoomMode = "scale";
+      this.zoomScale = 1;
+    } else {
+      this.zoomMode = "fit";
+      this.zoomScale = 1;
+    }
+    cx.notify();
+  }
+
+  cycleImageBg(cx) {
+    if (!this.showingImage()) {
+      return;
+    }
+    const idx = IMAGE_BG_MODES.indexOf(this.imageBg);
+    this.imageBg = IMAGE_BG_MODES[(idx + 1) % IMAGE_BG_MODES.length];
+    if (!checking()) {
+      setShared(SHARED_IMG_BG_KEY, this.imageBg);
+    }
+    cx.notify();
+  }
+
   copyPath(cx) {
     if (!this.path) {
       return;
@@ -738,6 +1155,29 @@ export default class FilePreview extends View {
     if (stroke === "cmd-r" || (!isMac && stroke === "ctrl-r")) {
       this.loadFile(cx, false);
       cx.stop_propagation();
+      return;
+    }
+    if (this.showingImage()) {
+      if (stroke === "cmd-=" || stroke === "cmd-+" || stroke === "ctrl-=" || stroke === "ctrl-+" || e.key === "=" || e.key === "+") {
+        this.stepZoom(1, cx);
+        cx.stop_propagation();
+        return;
+      }
+      if (stroke === "cmd--" || stroke === "ctrl--" || e.key === "-") {
+        this.stepZoom(-1, cx);
+        cx.stop_propagation();
+        return;
+      }
+      if (stroke === "cmd-0" || stroke === "ctrl-0" || e.key === "0") {
+        this.setZoomFit(cx);
+        cx.stop_propagation();
+        return;
+      }
+      if (stroke === "cmd-1" || stroke === "ctrl-1" || e.key === "1") {
+        this.toggleZoomFitOrActual(cx);
+        cx.stop_propagation();
+        return;
+      }
       return;
     }
     if (stroke === "alt-z") {
@@ -788,12 +1228,22 @@ export default class FilePreview extends View {
     const isMac = window()?.platform === "macos";
     const findHint = isMac ? "Find in file (⌘F)" : "Find in file (Ctrl+F)";
     const reloadHint = isMac ? "Reload from disk (⌘R)" : "Reload from disk (Ctrl+R)";
+    const inImageView = this.showingImage();
     const metaParts = [languageLabel(this.path)];
-    if (this.rawText !== null) {
+    if (inImageView) {
+      if (this.imageWidth > 0 && this.imageHeight > 0) {
+        metaParts.push(`${this.imageWidth} × ${this.imageHeight}`);
+      }
+      if (this.imageBytes > 0) {
+        metaParts.push(formatSize(this.imageBytes));
+      }
+    } else if (this.rawText !== null) {
       metaParts.push(`${this.lineCount} lines`);
       metaParts.push(formatSize(this.byteSize));
     }
     const canRenderMd = this.isMarkdown && this.displayText.length <= MAX_RENDERED_MD_CHARS;
+    const zoomLabel = this.zoomMode === "fit" ? "Fit" : `${Math.round(this.zoomScale * 100)}%`;
+    const bgLabel = this.imageBg === "dark" ? "Bg: Dark" : this.imageBg === "light" ? "Bg: Light" : "Bg: Auto";
 
     return h_flex()
       .id("fp-toolbar")
@@ -912,7 +1362,97 @@ export default class FilePreview extends View {
             ),
         ),
       )
-      .when(Boolean(this.code), (el) =>
+      .when(this.isSvg, (el) =>
+        el.child(
+          h_flex()
+            .id("fp-svg-toggle")
+            .h(22)
+            .p(1)
+            .gap(2)
+            .flex_none()
+            .items_center()
+            .rounded(6)
+            .bg(t.raised)
+            .child(
+              div()
+                .id("fp-svg-source")
+                .h(20)
+                .px(7)
+                .flex()
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .text_size(11)
+                .when(this.svgMode === "source", (b) => b.bg(t.selected).text_color(t.foreground).font_medium())
+                .when(this.svgMode !== "source", (b) => b.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => this.setSvgMode("source", cx))
+                .child("Source"),
+            )
+            .child(
+              div()
+                .id("fp-svg-preview")
+                .h(20)
+                .px(7)
+                .flex()
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .text_size(11)
+                .when(this.svgMode === "preview", (b) => b.bg(t.selected).text_color(t.foreground).font_medium())
+                .when(this.svgMode !== "preview", (b) => b.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => this.setSvgMode("preview", cx))
+                .child("Preview"),
+            ),
+        ),
+      )
+      .when(inImageView && Boolean(this.imageAssetPath), (el) =>
+        el
+          .child(
+            this.toolButton(
+              t,
+              "fp-zoom-out",
+              "",
+              "Zoom out (-)",
+              false,
+              (_e, cx) => this.stepZoom(-1, cx),
+              "mods/workspace-chrome/minus.svg",
+            ),
+          )
+          .child(
+            this.toolButton(
+              t,
+              "fp-zoom-fit",
+              zoomLabel,
+              "Toggle Fit / 100% (0 for Fit, 1 for 100%)",
+              this.zoomMode === "fit",
+              (_e, cx) => this.toggleZoomFitOrActual(cx),
+            ),
+          )
+          .child(
+            this.toolButton(
+              t,
+              "fp-zoom-in",
+              "",
+              "Zoom in (+)",
+              false,
+              (_e, cx) => this.stepZoom(1, cx),
+              "mods/workspace-chrome/plus.svg",
+            ),
+          )
+          .child(
+            this.toolButton(
+              t,
+              "fp-img-bg",
+              bgLabel,
+              "Switch canvas background (Auto / Dark / Light)",
+              this.imageBg !== "auto",
+              (_e, cx) => this.cycleImageBg(cx),
+            ),
+          ),
+      )
+      .when(!inImageView && Boolean(this.code), (el) =>
         el
           .child(
             this.toolButton(
@@ -1060,6 +1600,65 @@ export default class FilePreview extends View {
       );
   }
 
+  renderImageBody(t) {
+    if (!this.imageAssetPath) {
+      return h_flex()
+        .flex_1()
+        .min_h(0)
+        .items_center()
+        .justify_center()
+        .gap(8)
+        .text_color(t.dim)
+        .child(svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.muted).spin(900))
+        .child(div().text_size(12.5).child("Loading image…"));
+    }
+
+    const canvasBg =
+      this.imageBg === "dark" ? "#14161a" : this.imageBg === "light" ? "#f4f4f0" : t.background;
+
+    // Fit 模式自适应完整展示：SVG 铺满以便查看小矢量图标，光栅图以原像素尺寸为上限避免小图被强行放大糊掉。
+    if (this.zoomMode === "fit") {
+      const pic =
+        this.isSvg || this.imageWidth <= 0 || this.imageHeight <= 0
+          ? image(this.imageAssetPath).id("fp-image").size_full()
+          : image(this.imageAssetPath).id("fp-image").max_w_full().max_h_full();
+      return div()
+        .id("fp-image-stage")
+        .flex_1()
+        .min_h(0)
+        .size_full()
+        .p(20)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(canvasBg)
+        .child(pic);
+    }
+
+    const baseW = this.imageWidth > 0 ? this.imageWidth : 640;
+    const baseH = this.imageHeight > 0 ? this.imageHeight : 640;
+    const scaledW = Math.max(16, Math.round(baseW * this.zoomScale));
+    const scaledH = Math.max(16, Math.round(baseH * this.zoomScale));
+    return div()
+      .id("fp-image-scroll")
+      .flex_1()
+      .min_h(0)
+      .size_full()
+      .overflow_scrollbar()
+      .mode("hover")
+      .bg(canvasBg)
+      .child(
+        div()
+          .min_w_full()
+          .min_h_full()
+          .p(24)
+          .flex()
+          .items_center()
+          .justify_center()
+          .child(image(this.imageAssetPath).id("fp-image").w(scaledW).h(scaledH).flex_none()),
+      );
+  }
+
   renderBody(t) {
     if (!this.path) {
       return v_flex()
@@ -1084,6 +1683,9 @@ export default class FilePreview extends View {
         .child(svg("mods/workspace-chrome/file-text.svg").size(22).text_color(t.dim))
         .child(div().text_size(13).child(this.error))
         .child(div().text_size(11.5).text_color(t.dim).child(shortenPath(this.path)));
+    }
+    if (this.showingImage()) {
+      return this.renderImageBody(t);
     }
     if (!this.code) {
       return h_flex()

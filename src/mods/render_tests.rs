@@ -263,6 +263,17 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
+                // file-preview 本地图片暂存脚本模拟：返回尺寸/大小，或按路径返回超限/缺失错误。
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-preview-image")) => {
+                    let target = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned));
+                    let stdout = match target.as_deref() {
+                        Some("/fixture/project/assets/huge.png") => "ERR\ttoo_large\t20971520\n",
+                        Some("/fixture/project/assets/missing.png") => "ERR\tmissing\n",
+                        Some("/fixture/project/assets/logo.svg") => "OK\t2048\t1796891250\t0\t0\n",
+                        _ => "OK\t245760\t1796891250\t1280\t720\n",
+                    };
+                    Some(json!({"code":0,"stdout":stdout,"stderr":""}))
+                }
                 // file-open 快速打开弹窗通过 sh 返回 NUL 分隔的相对文件路径列表；large-project 夹具返回 8000 个文件用于压测单帧预算。
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open")) => {
                     let target_root = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned));
@@ -2493,4 +2504,169 @@ fn file_open_large_repo_filters_without_interrupt(cx: &mut TestAppContext) {
     assert!(!tree.contains("interrupted"), "unexpected QuickJS interrupt on 8000-file repo: {tree}");
     assert!(tree.contains("8000 files"), "expected 8000 indexed files footer: {tree}");
     assert!(tree.contains("mumi_multi_window.rs"), "expected fuzzy match result: {tree}");
+}
+
+#[gpui::test]
+fn file_preview_renders_images_zoom_and_svg_modes(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. PNG 光栅图：展示分辨率、文件大小、Fit 预览与缩放/背景切换控件，不展示文本搜索/换行按钮。
+    let mut png_values = fixture(
+        true,
+        json!({
+            "path": "/fixture/project/assets/demo.png",
+            "rel": "assets/demo.png",
+            "root": "/fixture/project",
+            "on": null,
+            "space": "s1"
+        }),
+        updates("current", "current"),
+    );
+    png_values.insert("checking".into(), json!(true));
+    let png_calls = Rc::new(RefCell::new(Calls::default()));
+    let png_policy = Policy::new()
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(png_values, png_calls.clone()))
+        .unwrap();
+    let png_root = staged.wrapper(
+        "mods/file-preview",
+        "cx.timer.after(20, cx => { this.stepZoom(1, cx); this.cycleImageBg(cx); });",
+    );
+    let w1 = cx.add_window(|_, _| Empty);
+    let mut s1 = w1
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), png_root, png_policy, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let fit_tree = w1.update(cx, |_, window, cx| s1.describe(window, cx).unwrap()).unwrap();
+    for needle in [
+        "PNG · 1280 × 720 · 240.0 KB",
+        "fp-zoom-out",
+        "fp-zoom-fit",
+        "fp-zoom-in",
+        "fp-img-bg",
+        "Bg: Auto",
+        "fp-image-stage",
+        "data/file-preview/img-",
+    ] {
+        assert!(fit_tree.contains(needle), "missing {needle} in fit view: {fit_tree}");
+    }
+    assert!(!fit_tree.contains("fp-find"), "raster image should not show text Find button: {fit_tree}");
+    assert!(!fit_tree.contains("fp-wrap"), "raster image should not show text Wrap button: {fit_tree}");
+
+    cx.executor().advance_clock(std::time::Duration::from_millis(25));
+    cx.run_until_parked();
+    let zoomed_tree = w1
+        .update(cx, |_, window, cx| {
+            let tree = s1.describe(window, cx).unwrap();
+            window.remove_window();
+            tree
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(png_calls.borrow().unexpected.is_empty(), "{:?}", png_calls.borrow().unexpected);
+    assert!(zoomed_tree.contains("150%"), "expected 150% zoom readout: {zoomed_tree}");
+    assert!(zoomed_tree.contains("Bg: Dark"), "expected Bg: Dark after cycling: {zoomed_tree}");
+    assert!(zoomed_tree.contains("fp-image-scroll"), "expected scrollable image viewport when zoomed: {zoomed_tree}");
+
+    // 2. SVG 文件：默认图形预览模式，并支持切到 Source 源码模式加载文本与打开搜索。
+    let mut svg_values = fixture(
+        true,
+        json!({
+            "path": "/fixture/project/assets/logo.svg",
+            "rel": "assets/logo.svg",
+            "root": "/fixture/project",
+            "on": null,
+            "space": "s1"
+        }),
+        updates("current", "current"),
+    );
+    svg_values.insert("checking".into(), json!(true));
+    let svg_calls = Rc::new(RefCell::new(Calls::default()));
+    let svg_herdr = module(svg_values, svg_calls.clone()).async_function("readTextFile", move |a| {
+        assert_eq!(a.string(0)?, "/fixture/project/assets/logo.svg");
+        Ok(std::future::ready(Ok("<svg viewBox=\"0 0 24 24\"><circle r=\"10\"/></svg>".into())))
+    });
+    let svg_policy = Policy::new()
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(svg_herdr)
+        .unwrap();
+    let svg_root = staged.wrapper(
+        "mods/file-preview",
+        "cx.timer.after(20, cx => { this.setSvgMode('source', cx); });",
+    );
+    let w2 = cx.add_window(|_, _| Empty);
+    let mut s2 = w2
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), svg_root, svg_policy, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let svg_preview_tree = w2.update(cx, |_, window, cx| s2.describe(window, cx).unwrap()).unwrap();
+    assert!(svg_preview_tree.contains("fp-svg-toggle"), "{svg_preview_tree}");
+    assert!(svg_preview_tree.contains("fp-image-stage"), "{svg_preview_tree}");
+
+    cx.executor().advance_clock(std::time::Duration::from_millis(25));
+    cx.run_until_parked();
+    let svg_source_tree = w2
+        .update(cx, |_, window, cx| {
+            let tree = s2.describe(window, cx).unwrap();
+            window.remove_window();
+            tree
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(svg_calls.borrow().unexpected.is_empty(), "{:?}", svg_calls.borrow().unexpected);
+    assert!(svg_source_tree.contains("fp-find"), "SVG source mode should enable Find: {svg_source_tree}");
+    assert!(svg_source_tree.contains("fp-wrap"), "SVG source mode should enable Wrap: {svg_source_tree}");
+
+    // 3. 图片过大与文件缺失错误提示。
+    for (path, expected_msg) in [
+        ("/fixture/project/assets/huge.png", "Image is too large to preview (20.00 MB > 16.00 MB)"),
+        ("/fixture/project/assets/missing.png", "This file is no longer available"),
+    ] {
+        let mut err_values = fixture(
+            true,
+            json!({
+                "path": path,
+                "rel": "assets/err.png",
+                "root": "/fixture/project",
+                "on": null,
+                "space": "s1"
+            }),
+            updates("current", "current"),
+        );
+        err_values.insert("checking".into(), json!(true));
+        let err_calls = Rc::new(RefCell::new(Calls::default()));
+        let err_policy = Policy::new()
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(module(err_values, err_calls.clone()))
+            .unwrap();
+        let w = cx.add_window(|_, _| Empty);
+        let mut s = w
+            .update(cx, |_, window, cx| {
+                DescriptionSession::load(
+                    ShellRuntime::new_isolated().unwrap(),
+                    staged.0.join("mods/file-preview"),
+                    err_policy,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let tree = w
+            .update(cx, |_, window, cx| {
+                let tree = s.describe(window, cx).unwrap();
+                window.remove_window();
+                tree
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(err_calls.borrow().unexpected.is_empty(), "{:?}", err_calls.borrow().unexpected);
+        assert!(tree.contains(expected_msg), "expected {expected_msg}: {tree}");
+    }
 }
