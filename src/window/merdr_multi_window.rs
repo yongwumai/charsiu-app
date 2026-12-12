@@ -1,0 +1,683 @@
+//! Merdr 多窗口与单窗单 Space（`space_per_window`）路由逻辑。
+//!
+//! 从 `src/window.rs` 抽离，降低与上游 Herdr 同步时的核心文件冲突面。
+
+use super::*;
+
+/// 异步终端启动落盘后的多窗路由动作（用于 `space_per_window` 模式）。
+pub(super) enum LaunchPostAction {
+    None,
+    OpenSpaceWindow(String),
+    RouteTabWindow { space: String, tab: String },
+}
+
+/// 非主窗口在 core 断开后等待主窗口完成重连并广播 `Request::Reconnected`；
+/// 若主窗口先关闭且当前窗口晋升为主窗口，则返回 `Some(true)` 接管重连；
+/// 若窗口已销毁则返回 `None`，若已收到新连接则返回 `Some(false)`。
+pub(super) async fn wait_for_primary_reconnect(
+    this: &WeakEntity<AppWindow>,
+    core: &Arc<Core>,
+    cx: &mut AsyncWindowContext,
+) -> Option<bool> {
+    loop {
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+        let Ok((still_same, now_primary)) = this.update(cx, |this, _| {
+            (Arc::ptr_eq(&this.core, core), mods::is_primary(this.window_id))
+        }) else {
+            return None;
+        };
+        if !still_same {
+            return Some(false);
+        }
+        if now_primary {
+            return Some(true);
+        }
+    }
+}
+
+impl AppWindow {
+    /// 捕获当前窗口的视图快照，未加载完远端文档时保留初始恢复视图中的对应机器状态。
+    pub(super) fn current_view(&self) -> Option<crate::mirror::View> {
+        if self.documents.values().any(|s| s.document.is_some()) || !self.model.spaces.is_empty() {
+            let mut view = crate::mirror::View::capture(&self.model);
+            if let Some(saved) = &self.initial_view {
+                view.preserve_unloaded(saved, |machine| {
+                    self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.document.is_some())
+                });
+            }
+            Some(view)
+        } else {
+            self.initial_view.clone()
+        }
+    }
+
+    /// 采集当前窗口的位置、视图与布局，用于会话持久化（`app-windows.json`）。
+    pub fn capture_saved_window(&self, window: &Window, cx: &App) -> crate::place::SavedWindow {
+        crate::place::SavedWindow {
+            id: self.slot_id.clone(),
+            place: crate::place::capture_place(window, cx, None),
+            view: self.current_view(),
+            layout: Some(self.layout_name.clone()),
+        }
+    }
+
+    /// 计算当前窗口应显示的标题（自定义标题优先，其次当前 Space 名，默认 `Merdr`）。
+    pub(super) fn desired_window_title(&self) -> String {
+        if let Some(custom) = &self.custom_title {
+            return custom.clone();
+        }
+        if let Some(space) = self.model.active_space() {
+            let name = self.model.space_name(space, &home());
+            if !name.is_empty() {
+                return format!("{name} — Merdr");
+            }
+        }
+        "Merdr".into()
+    }
+
+    /// 标题发生变化时同步更新系统窗口标题，避免每帧重复调用平台接口。
+    pub(super) fn update_window_title(&mut self, window: &mut Window) {
+        let desired = self.desired_window_title();
+        if self.last_title.as_deref() != Some(desired.as_str()) {
+            self.last_title = Some(desired.clone());
+            window.set_window_title(&desired);
+        }
+    }
+
+    /// 响应系统窗口焦点切换：更新活跃窗口路由、可见终端集合、全局布局菜单与 Mod 快照。
+    pub(super) fn window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if active == self.window_active {
+            if active {
+                mods::set_active_window(self.window_id);
+            }
+            return;
+        }
+        self.window_active = active;
+        if active {
+            mods::set_active_window(self.window_id);
+            mods::set_looking(self.window_id, self.visible_addresses().into_iter().collect());
+            if mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned)).as_deref() != Some(self.layout_name.as_str()) {
+                mods::set_shared("layout".into(), json!(self.layout_name));
+                #[cfg(target_os = "macos")]
+                crate::macos::refresh_menus(cx);
+            }
+            self.sync(window, cx);
+        } else {
+            self.looked.clear();
+            mods::set_looking(self.window_id, HashSet::new());
+        }
+        // Tell mods now: render publishes window() too, but a mod it refreshes
+        // waits for another frame, which an idle window that just lost focus
+        // may not draw for a long time.
+        if mods::publish_window_for(self.window_id, self.window_json(window)) {
+            self.refresh_snapshot_mods(cx);
+        }
+    }
+
+    /// 处理系统关窗回调：多窗时仅关闭本窗口，单窗退出前保存完整会话并触发整体退出清理。
+    pub(super) fn close_window_on_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mods::window_count() > 1 {
+            self.close_single_window(window, cx);
+        } else {
+            let entry = self.capture_saved_window(window, cx);
+            crate::place::save_session(vec![entry]);
+            crate::place::save(window, cx);
+            self.drain_documents(true, window, cx);
+            self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
+            mods::unregister_window(self.window_id);
+        }
+    }
+
+    /// 当本地 `model.recent` 相比上次广播有变化时，立即同步到其他窗口以防状态漂移。
+    pub(super) fn sync_recent_broadcast(&mut self) {
+        if self.model.recent != self.published_recent {
+            let latest = self.model.recent.clone();
+            self.published_recent = latest.clone();
+            mods::broadcast_others(self.window_id, || Request::SyncRecent(latest.clone()));
+        }
+    }
+
+    /// 将通知 Toast 路由到当前活跃窗口展示，避免用户在其他窗口工作时漏看提示。
+    pub(super) fn deliver_toast(&mut self, notification: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = json!({ "kind": "toast", "notification": notification });
+        let target = mods::active_window_id().unwrap_or(self.window_id);
+        if target == self.window_id {
+            self.open_overlay(mods::new_overlay_id(), spec, window, cx);
+        } else {
+            mods::request_window(target, Request::OpenOverlay { id: mods::new_overlay_id(), spec });
+        }
+    }
+
+    /// 启动恢复窗口在目标 Space 所属机器的首份文档尚未成功拉回前，保留 `initial_view.active` 作为占位，
+    /// 避免初始化 `sync()` 或首轮短暂 `Unavailable` 把路由中的占位擦成 `None` 导致并发重开同一 Space 窗口。
+    pub(super) fn waiting_initial_space(&self) -> Option<&str> {
+        let target = self.initial_view.as_ref()?.active()?;
+        let machine = target.split_once('/').map(|(m, _)| m).unwrap_or("");
+        if machine.is_empty() {
+            let loaded = self.documents.get("").is_some_and(|s| s.document.is_some());
+            return (self.model.active.is_none() && !loaded).then_some(target);
+        }
+        if self.model.active.as_deref() == Some(target) {
+            return None;
+        }
+        let local_ready = self.documents.get("").is_some_and(|s| s.document.is_some());
+        if !local_ready {
+            return Some(target);
+        }
+        let remote_waiting = self.documents.get(machine).is_some_and(|s| s.connected && s.document.is_none());
+        remote_waiting.then_some(target)
+    }
+
+    /// 返回当前窗口在进程路由器中应占用的 Space ID。
+    pub(super) fn claimed_space(&self) -> Option<String> {
+        self.pinned_initial_space
+            .clone()
+            .or_else(|| self.waiting_initial_space().map(str::to_owned))
+            .or_else(|| self.model.active.clone())
+    }
+
+    /// 进程内仍有其他窗口存活时，仅关闭当前这扇系统窗口并清理其槽位与路由登记。
+    pub(crate) fn close_single_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 先取消本窗口挂起的几何位置防抖任务，避免关窗后将旧快照覆写回 app-windows.json。
+        self.place_write = None;
+        self.drain_documents(false, window, cx);
+        self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
+        mods::unregister_window(self.window_id);
+        crate::place::remove_window(&self.slot_id);
+        mods::broadcast(|| Request::RefreshOpenSpaces);
+    }
+
+    /// 打开一个专门展示 `space_id` 的独立窗口，并按 `step` 级联偏移位置。
+    pub(super) fn open_space_window(
+        &self,
+        space_id: &str,
+        layout: Option<String>,
+        step: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(u64, String), String> {
+        let mut seed_model = self.model.clone();
+        seed_model.active = Some(space_id.to_owned());
+        let view = crate::mirror::View::capture(&self.model).with_active(space_id.to_owned());
+        let layout = layout.unwrap_or_else(|| self.layout_name.clone());
+        let slot_id = crate::place::next_slot_id();
+        let bounds = crate::place::cascade_step(window, step, cx);
+        let launch = crate::WindowLaunch {
+            slot_id: slot_id.clone(),
+            initial_view: Some(view),
+            initial_layout: Some(layout),
+            seed_model: Some(seed_model),
+            pinned_initial_space: Some(space_id.to_owned()),
+            bounds,
+            is_initial: false,
+        };
+        crate::open_additional_window(self.core.clone(), launch, cx).map(|wid| (wid, slot_id))
+    }
+
+    /// 在 `space_per_window` 模式下，启动首次拉到文档（或采纳孤儿终端）后，
+    /// 为尚未被任何已打开窗口展示的 Space 自动打开独立窗口；每个 Space 仅在启动时自动弹一次，
+    /// 避免用户手动关闭其中一扇窗口后又被重新弹开。
+    pub(super) fn ensure_space_windows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        const MAX_AUTO_SPACE_WINDOWS: usize = 12;
+        if !self.is_initial || !self.person.space_per_window || self.draining {
+            return;
+        }
+        if let Some(active) = self.model.active.clone() {
+            mods::set_window_space(self.window_id, Some(active.clone()));
+            self.auto_opened_spaces.insert(active);
+        }
+        let open = mods::open_spaces();
+        // 把启动时本就已打开（含恢复占位中）的 Space 一并记为已处理，
+        // 避免用户随后手动关掉其中一扇窗口后，在采纳终端或新机器接入时又被自动弹回。
+        self.auto_opened_spaces.extend(open.iter().cloned());
+        let uncovered: Vec<String> = self
+            .model
+            .spaces
+            .iter()
+            .map(|s| s.id.clone())
+            .filter(|id| !open.contains(id) && !self.auto_opened_spaces.contains(id))
+            .collect();
+        if uncovered.is_empty() {
+            return;
+        }
+        let mut step = 1usize;
+        for space_id in uncovered {
+            if mods::window_count() >= MAX_AUTO_SPACE_WINDOWS {
+                tracing::warn!(
+                    limit = MAX_AUTO_SPACE_WINDOWS,
+                    "skipping auto-opening additional space windows beyond limit"
+                );
+                break;
+            }
+            self.auto_opened_spaces.insert(space_id.clone());
+            match self.open_space_window(&space_id, None, step, window, cx) {
+                Ok(_) => step += 1,
+                Err(error) => tracing::warn!("cannot auto-open window for space {space_id}: {error}"),
+            }
+        }
+    }
+
+    /// 单窗单 Space 模式下，若启动恢复的旧 Space 槽位已失效，或外部删除了当前 Space 导致
+    /// 模型被动回落到已被其他窗口占用的 Space，则在此收敛化解冲突，防止留下两扇同 Space 窗口。
+    /// 返回 `Some(true)` 表示已改选空闲 Space；返回 `Some(false)` 表示当前窗口已自关闭；返回 `None` 表示无冲突。
+    pub(super) fn resolve_space_fallback_collision(
+        &mut self,
+        loaded_first_doc: bool,
+        active_before: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let fallback_collision = (loaded_first_doc || (active_before.is_some() && active_before != self.model.active.as_deref()))
+            && self.person.space_per_window
+            && !self.draining
+            && mods::window_count() > 1
+            && self.pinned_initial_space.is_none()
+            && self.waiting_initial_space().is_none();
+        if fallback_collision
+            && let Some(active) = self.model.active.clone()
+            && mods::other_window_for_space(&active, self.window_id).is_some()
+        {
+            if self.is_initial && loaded_first_doc {
+                let open = mods::open_spaces();
+                if let Some(alt) = self.model.spaces.iter().map(|s| s.id.clone()).find(|id| !open.contains(id)) {
+                    self.model.active = Some(alt);
+                    return Some(true);
+                }
+            }
+            self.close_single_window(window, cx);
+            window.remove_window();
+            return Some(false);
+        }
+        None
+    }
+
+    /// 切换目标 Space：开启 `space_per_window` 时优先聚焦已有对应窗口，未打开且当前窗口已有 Space 则新开独立窗口。
+    /// 返回 `true` 表示当前窗口本地模型有变化、需要继续 `sync`。
+    pub(super) fn select_space(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.model.active.as_deref() == Some(id.as_str()) {
+            window.activate_window();
+            cx.activate(true);
+            return true;
+        }
+        if self.person.space_per_window {
+            if let Some(target_window) = mods::window_for_space(&id)
+                && target_window != self.window_id
+            {
+                mods::request_window(target_window, Request::FocusWindow);
+                return false;
+            }
+            if self.model.active.is_some() {
+                if let Err(error) = self.open_space_window(&id, None, 1, window, cx) {
+                    self.fail(error);
+                }
+                return false;
+            }
+        }
+        self.pinned_initial_space = None;
+        self.model.active = Some(id);
+        true
+    }
+
+    /// 聚焦 Agent：开启 `space_per_window` 时若目标终端属于其他 Space，直接跳转或打开该 Space 的窗口。
+    pub(super) fn focus_agent_or_route(&mut self, addr: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.person.space_per_window
+            && let Some(target_space) = self.model.pane_of(addr).and_then(|p| self.model.space_of(&p)).map(|s| s.id.clone())
+            && self.model.active.as_deref() != Some(target_space.as_str())
+        {
+            if let Some(target_window) = mods::window_for_space(&target_space)
+                && target_window != self.window_id
+            {
+                mods::request_window(target_window, Request::FocusAgent(addr.to_owned()));
+                return false;
+            }
+            if self.model.active.is_some() {
+                match self.open_space_window(&target_space, None, 1, window, cx) {
+                    Ok((target_window, _)) => {
+                        mods::request_window(target_window, Request::FocusAgent(addr.to_owned()));
+                        return false;
+                    }
+                    Err(error) => tracing::warn!("cannot open space window for agent {addr}: {error}"),
+                }
+            }
+        }
+        self.focus_agent(addr);
+        true
+    }
+
+    /// 当最后一个终端自然退出导致当前窗口的 Space 被移除时，同步历史并在多窗场景下自动关闭该空窗口。
+    pub(super) fn maybe_close_window_for_removed_space(
+        &mut self,
+        active_before: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(prev) = active_before else {
+            return false;
+        };
+        if self.model.space(prev).is_some() {
+            return false;
+        }
+        self.sync_recent_broadcast();
+        if self.person.space_per_window && mods::window_count() > 1 {
+            self.close_single_window(window, cx);
+            window.remove_window();
+            return true;
+        }
+        false
+    }
+
+    /// `space.close` 移除 Space 后的多窗收尾：同步最近关闭历史，并在 `space_per_window` 下关闭对应专属窗口。
+    /// 返回 `true` 表示当前窗口已关闭，调用方应直接返回。
+    pub(super) fn after_space_closed(
+        &mut self,
+        id: &str,
+        was_my_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_recent_broadcast();
+        if self.person.space_per_window {
+            if was_my_active && mods::window_count() > 1 {
+                // 关闭该 Space 专属窗口前会经 close_single_window -> drain_documents 持久化变更。
+                self.close_single_window(window, cx);
+                window.remove_window();
+                return true;
+            }
+            if !was_my_active {
+                let closed = id.to_owned();
+                mods::broadcast_others(self.window_id, || Request::SpaceClosed(closed.clone()));
+            }
+        }
+        false
+    }
+
+    /// 执行异步终端启动提交后的多窗路由动作（新开 Space 窗口或跨窗聚焦目标 Tab）。
+    pub(super) fn apply_launch_post_action(
+        &mut self,
+        mut value: Value,
+        post: LaunchPostAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        match post {
+            LaunchPostAction::None => Ok(value),
+            LaunchPostAction::OpenSpaceWindow(space_id) => {
+                // 文档提交后再拉起新 Space 专属窗口，避免新窗口拉到旧快照。
+                match self.open_space_window(&space_id, None, 1, window, cx) {
+                    Ok((window_id, _)) => {
+                        value["window"] = json!(window_id);
+                        Ok(value)
+                    }
+                    Err(error) => {
+                        self.model.active = Some(space_id);
+                        self.sync(window, cx);
+                        Err(error)
+                    }
+                }
+            }
+            LaunchPostAction::RouteTabWindow { space: space_id, tab: tab_id } => {
+                // 跨 Space 新建并聚焦 Tab 时，将焦点路由到目标 Space 对应的独立窗口。
+                if let Some(target_window) = mods::window_for_space(&space_id)
+                    && target_window != self.window_id
+                {
+                    mods::request_window(target_window, Request::FocusTab(tab_id));
+                } else if let Ok((target_window, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
+                    mods::request_window(target_window, Request::FocusTab(tab_id));
+                }
+                Ok(value)
+            }
+        }
+    }
+
+    /// 单窗单 Space 模式下新建 Mod Tab：若目标属于其他 Space 且要求聚焦，
+    /// 则保持当前窗口留在原 Space，提交文档后将焦点路由到目标 Space 的专属窗口。
+    pub(super) fn new_mod_tab_routed(
+        &mut self,
+        target_space: Option<String>,
+        name: &str,
+        mod_name: String,
+        props: Value,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let cross_space = self.person.space_per_window
+            && focus
+            && self.model.active.is_some()
+            && target_space.as_deref().is_some_and(|s| self.model.active.as_deref() != Some(s));
+        let local_focus = focus && !cross_space;
+        let result = self.new_mod_tab(target_space, name, mod_name, props, local_focus);
+        match result {
+            Ok(val) if cross_space => {
+                if let (Some(space_id), Some(tab_id)) = (
+                    val.get("space").and_then(Value::as_str).map(str::to_owned),
+                    val.get("tab").and_then(Value::as_str).map(str::to_owned),
+                ) {
+                    self.flush_documents(false, window, cx);
+                    if let Some(target_window) = mods::window_for_space(&space_id)
+                        && target_window != self.window_id
+                    {
+                        mods::request_window(target_window, Request::FocusTab(tab_id));
+                    } else if let Ok((target_window, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
+                        mods::request_window(target_window, Request::FocusTab(tab_id));
+                    }
+                }
+                Ok(val)
+            }
+            other => other,
+        }
+    }
+
+    /// 跨 Space 选择 Tab 时，在 `space_per_window` 模式下将焦点路由到目标 Space 的窗口。
+    /// 返回 `true` 表示请求已被跨窗路由或报错处理，调用方无需再本地切换。
+    pub(super) fn route_cross_space_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.person.space_per_window
+            && let Some(target_space) = self.model.space_of(id).map(|s| s.id.clone())
+            && self.model.active.as_deref() != Some(target_space.as_str())
+        {
+            if let Some(target_window) = mods::window_for_space(&target_space)
+                && target_window != self.window_id
+            {
+                mods::request_window(target_window, Request::FocusTab(id.to_owned()));
+                return true;
+            }
+            if self.model.active.is_some() {
+                match self.open_space_window(&target_space, None, 1, window, cx) {
+                    Ok((target_window, _)) => {
+                        mods::request_window(target_window, Request::FocusTab(id.to_owned()));
+                    }
+                    Err(error) => self.fail(error),
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 跨 Space 聚焦 Pane 时，在 `space_per_window` 模式下将焦点路由到目标 Space 的窗口。
+    /// 返回 `true` 表示请求已被跨窗路由或报错处理，调用方无需再本地聚焦。
+    pub(super) fn route_cross_space_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.person.space_per_window
+            && let Some(target_space) = self.model.space_of(pane_id).map(|s| s.id.clone())
+            && self.model.active.as_deref() != Some(target_space.as_str())
+        {
+            if let Some(target_window) = mods::window_for_space(&target_space)
+                && target_window != self.window_id
+            {
+                mods::request_window(target_window, Request::FocusPane(pane_id.to_owned()));
+                return true;
+            }
+            if self.model.active.is_some() {
+                match self.open_space_window(&target_space, None, 1, window, cx) {
+                    Ok((target_window, _)) => {
+                        mods::request_window(target_window, Request::FocusPane(pane_id.to_owned()));
+                    }
+                    Err(error) => self.fail(error),
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 处理 `window.new` 命令：支持人手弹窗选择器、已开 Space 去重切窗，以及独立窗口拉起。
+    pub(super) fn dispatch_window_new(&mut self, a: &Value, person: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let requested_space = Self::owned(a, "space");
+        if let Some(id) = &requested_space
+            && self.model.space(id).is_none()
+        {
+            return self.fail(format!("no space {id:?}"));
+        }
+        let requested_layout = Self::owned(a, "layout");
+        if let Some(name) = &requested_layout
+            && (!mods::valid_name(name) || !layout_path(name).exists())
+        {
+            return self.fail(format!("no layout {name:?} in layouts/"));
+        }
+        // 单窗单 Space 模式下，人手触发无参新建窗口时弹出选择器（选已有 Space 切窗或选目录开新 Space）。
+        if self.person.space_per_window
+            && person
+            && requested_space.is_none()
+            && requested_layout.is_none()
+            && self.view_mod("window-new").is_some()
+        {
+            if self.overlays.iter().any(|o| o.id == "window-new") {
+                self.close_overlay("window-new", window, cx);
+            } else {
+                let spec = json!({ "mod": "window-new", "kind": "dialog", "width": 520, "height": 480 });
+                self.open_overlay("window-new".into(), spec, window, cx);
+            }
+            return;
+        }
+        // 目标 Space（未传 space 时即当前窗口的 Space）已在某扇窗口打开时，直接切到对应窗口而不重复开第二扇。
+        let target_space = requested_space.clone().or_else(|| self.model.active.clone());
+        if self.person.space_per_window
+            && let Some(id) = &target_space
+            && let Some(existing_wid) = mods::window_for_space(id)
+        {
+            if existing_wid == self.window_id {
+                window.activate_window();
+                cx.activate(true);
+            } else {
+                mods::request_window(existing_wid, Request::FocusWindow);
+            }
+            self.reply = Some(json!({
+                "window": existing_wid,
+                "space": id,
+                "existing": true,
+            }));
+            return;
+        }
+        let layout = requested_layout.unwrap_or_else(|| self.layout_name.clone());
+        let opened = match &requested_space {
+            Some(id) => self.open_space_window(id, Some(layout.clone()), 1, window, cx),
+            None => {
+                let seed_model = self.model.clone();
+                let view = crate::mirror::View::capture(&self.model);
+                let slot_id = crate::place::next_slot_id();
+                let bounds = crate::place::cascade_from(window, cx);
+                let launch = crate::WindowLaunch {
+                    slot_id: slot_id.clone(),
+                    initial_view: Some(view),
+                    initial_layout: Some(layout.clone()),
+                    seed_model: Some(seed_model),
+                    pinned_initial_space: self.model.active.clone(),
+                    bounds,
+                    is_initial: false,
+                };
+                crate::open_additional_window(self.core.clone(), launch, cx).map(|wid| (wid, slot_id))
+            }
+        };
+        match opened {
+            Ok((window_id, slot_id)) => {
+                self.reply = Some(json!({
+                    "window": window_id,
+                    "slot": slot_id,
+                    "space": requested_space.or_else(|| self.model.active.clone()),
+                    "layout": layout,
+                }));
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// 处理 Merdr 扩展的跨窗口 `Request` 消息。
+    pub(super) fn handle_merdr_request(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        match req {
+            Request::SyncDocuments => self.flush_documents(true, window, cx),
+            Request::RefreshLook => {
+                for term in self.terms.values() {
+                    term.view.read(cx).refresh_theme();
+                }
+                self.sync_terminal_padding(cx);
+                mods::apply_theme(cx);
+                self.refresh_mods(cx);
+                window.refresh();
+            }
+            Request::Reconnected(core) => self.reconnected(core, cx),
+            Request::SyncRecent(recent) => {
+                if self.model.recent != recent {
+                    self.model.recent = recent.clone();
+                    self.published_recent = recent;
+                    self.publish(cx);
+                    self.save_view();
+                }
+            }
+            Request::FocusWindow => {
+                window.activate_window();
+                cx.activate(true);
+            }
+            Request::FocusAgent(addr) => {
+                self.focus_agent(&addr);
+                self.sync(window, cx);
+                window.activate_window();
+                cx.activate(true);
+            }
+            Request::FocusTab(tab_id) => {
+                if self.model.select_tab(&tab_id) {
+                    self.sync(window, cx);
+                }
+                window.activate_window();
+                cx.activate(true);
+            }
+            Request::FocusPane(pane_id) => {
+                if self.model.tab_of(&pane_id).is_some() {
+                    self.focused_block = None;
+                    self.model.focus_pane(&pane_id);
+                    self.focused_pane = None;
+                    self.agent = self.model.address_of(&pane_id);
+                    self.swapped.remove(&pane_id);
+                    self.sync(window, cx);
+                }
+                window.activate_window();
+                cx.activate(true);
+            }
+            Request::RefreshOpenSpaces => {
+                self.publish_model(cx);
+            }
+            Request::SpaceClosed(space_id) => {
+                if self.person.space_per_window
+                    && self.model.active.as_deref() == Some(space_id.as_str())
+                    && mods::window_count() > 1
+                {
+                    self.close_single_window(window, cx);
+                    window.remove_window();
+                }
+            }
+            _ => unreachable!("non-merdr request routed to handle_merdr_request"),
+        }
+    }
+
+    /// 返回当前窗口的摘要信息（供 `merdr windows` 控制协议查询）。
+    pub(super) fn window_summary_json(&self) -> Value {
+        let space_name = self.model.active_space().map(|s| self.model.space_name(s, &home()));
+        json!({
+            "space": self.model.active,
+            "space_name": space_name,
+            "tab": self.model.active_tab().map(|c| c.id.clone()),
+            "layout": self.layout_name,
+            "title": self.desired_window_title(),
+        })
+    }
+}

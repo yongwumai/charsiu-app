@@ -11,11 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::{Rc, Weak};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
 include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
+
+mod window_router;
+pub use window_router::*;
 
 #[cfg(test)]
 mod render_tests;
@@ -579,39 +581,6 @@ pub enum Request {
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
 
-/// Process-wide registry of live AppWindows so mods, menus, and the control socket
-/// route messages to the right window without sharing a single global channel.
-struct WindowRouter {
-    next_id: u64,
-    windows: BTreeMap<u64, WindowEntry>,
-    active: Option<u64>,
-    primary: Option<u64>,
-    fallback: Option<async_channel::Sender<Request>>,
-    /// Deduplicates (terminal_address, alert_kind) notifications across windows.
-    last_alerts: HashMap<(String, u8), (u64, Instant)>,
-}
-
-struct WindowEntry {
-    tx: async_channel::Sender<Request>,
-    slot_id: String,
-    active_space: Option<String>,
-}
-
-impl Default for WindowRouter {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            windows: BTreeMap::new(),
-            active: None,
-            primary: None,
-            fallback: None,
-            last_alerts: HashMap::new(),
-        }
-    }
-}
-
-static ROUTER: LazyLock<Mutex<WindowRouter>> = LazyLock::new(|| Mutex::new(WindowRouter::default()));
-
 thread_local! {
     static FINAL_KILLS: RefCell<Option<(std::sync::Arc<crate::hc::Core>, std::time::Instant)>> = const { RefCell::new(None) };
 }
@@ -629,201 +598,6 @@ pub fn final_cleanup(core: std::sync::Arc<crate::hc::Core>, deadline: std::time:
     });
     let _reset = Reset;
     body();
-}
-
-/// Registers an open AppWindow and returns its unique window ID.
-#[cfg(test)]
-pub fn register_window(slot_id: String, tx: async_channel::Sender<Request>) -> u64 {
-    register_window_with_space(slot_id, None, tx)
-}
-
-/// Registers an open AppWindow with its initial claimed space so concurrent
-/// startup syncs immediately see which spaces already own a window.
-pub fn register_window_with_space(slot_id: String, active_space: Option<String>, tx: async_channel::Sender<Request>) -> u64 {
-    let id = {
-        let mut router = ROUTER.lock().unwrap();
-        let id = router.next_id;
-        router.next_id += 1;
-        router.windows.insert(id, WindowEntry { tx, slot_id, active_space });
-        if router.primary.is_none() {
-            router.primary = Some(id);
-        }
-        router.active = Some(id);
-        id
-    };
-    WINDOWS.with_borrow_mut(|windows| {
-        windows.entry(id).or_default();
-    });
-    id
-}
-
-/// Registers an AppWindow using the fallback sender created by `install_policy()`
-/// (used by tests and legacy single-window constructors that pass only the receiver).
-#[cfg(test)]
-pub fn register_fallback_window(slot_id: String) -> u64 {
-    let tx = ROUTER
-        .lock()
-        .unwrap()
-        .fallback
-        .clone()
-        .unwrap_or_else(|| async_channel::unbounded().0);
-    register_window(slot_id, tx)
-}
-
-/// Unregisters a closing AppWindow, promoting primary/active ownership to a surviving window.
-pub fn unregister_window(window_id: u64) {
-    {
-        let mut router = ROUTER.lock().unwrap();
-        router.windows.remove(&window_id);
-        if router.primary == Some(window_id) {
-            router.primary = router.windows.keys().next().copied();
-        }
-        if router.active == Some(window_id) {
-            router.active = router.windows.keys().next_back().copied();
-        }
-    }
-    WINDOWS.with_borrow_mut(|windows| {
-        windows.remove(&window_id);
-    });
-    LOOKING.with_borrow_mut(|looking| {
-        looking.remove(&window_id);
-    });
-    COMMANDS.with_borrow_mut(|commands| {
-        commands.retain(|(wid, _, _, tx)| *wid != window_id && !tx.is_closed());
-    });
-    LIVE_READS.with_borrow_mut(|copies| {
-        copies.retain(|_, (wid, reads)| *wid != window_id && reads.strong_count() > 0);
-    });
-}
-
-/// Marks a registered window as the most recently active window.
-pub fn set_active_window(window_id: u64) {
-    let mut router = ROUTER.lock().unwrap();
-    if router.windows.contains_key(&window_id) {
-        router.active = Some(window_id);
-    }
-}
-
-/// Updates the space ID currently displayed by `window_id`.
-pub fn set_window_space(window_id: u64, space: Option<String>) {
-    let mut router = ROUTER.lock().unwrap();
-    if let Some(entry) = router.windows.get_mut(&window_id) {
-        entry.active_space = space;
-    }
-}
-
-/// Returns the registered window currently displaying `space` (preferring the
-/// active window when multiple windows show the same space).
-pub fn window_for_space(space: &str) -> Option<u64> {
-    let router = ROUTER.lock().unwrap();
-    if let Some(active) = router.active
-        && router.windows.get(&active).is_some_and(|e| e.active_space.as_deref() == Some(space))
-    {
-        return Some(active);
-    }
-    router
-        .windows
-        .iter()
-        .find(|(_, entry)| entry.active_space.as_deref() == Some(space))
-        .map(|(&id, _)| id)
-}
-
-/// 返回除 `exclude_window_id` 外正在展示（或启动占位）`space` 的窗口 ID，
-/// 用于单窗单 Space 模式下检测并化解重复 Space 窗口冲突。
-pub fn other_window_for_space(space: &str, exclude_window_id: u64) -> Option<u64> {
-    let router = ROUTER.lock().unwrap();
-    if let Some(active) = router.active
-        && active != exclude_window_id
-        && router.windows.get(&active).is_some_and(|e| e.active_space.as_deref() == Some(space))
-    {
-        return Some(active);
-    }
-    router
-        .windows
-        .iter()
-        .find(|(id, entry)| **id != exclude_window_id && entry.active_space.as_deref() == Some(space))
-        .map(|(&id, _)| id)
-}
-
-/// Returns all space IDs currently claimed by open OS windows.
-pub fn open_spaces() -> HashSet<String> {
-    let router = ROUTER.lock().unwrap();
-    router.windows.values().filter_map(|e| e.active_space.clone()).collect()
-}
-
-/// Returns whether this window is the designated primary coordinator for process-wide work.
-pub fn is_primary(window_id: u64) -> bool {
-    let router = ROUTER.lock().unwrap();
-    router.primary.is_none() || router.primary == Some(window_id)
-}
-
-pub fn window_count() -> usize {
-    ROUTER.lock().unwrap().windows.len()
-}
-
-pub fn window_list() -> Vec<(u64, String, bool)> {
-    let router = ROUTER.lock().unwrap();
-    let active = router.active.filter(|id| router.windows.contains_key(id)).or_else(|| router.windows.keys().next().copied());
-    router.windows.iter().map(|(&id, entry)| (id, entry.slot_id.clone(), active == Some(id))).collect()
-}
-
-pub fn active_window_id() -> Option<u64> {
-    let router = ROUTER.lock().unwrap();
-    router.active.filter(|id| router.windows.contains_key(id)).or_else(|| router.windows.keys().next().copied())
-}
-
-pub fn window_sender(window_id: u64) -> Option<async_channel::Sender<Request>> {
-    ROUTER.lock().unwrap().windows.get(&window_id).map(|entry| entry.tx.clone())
-}
-
-pub fn active_sender() -> Option<async_channel::Sender<Request>> {
-    let router = ROUTER.lock().unwrap();
-    router
-        .active
-        .and_then(|id| router.windows.get(&id))
-        .or_else(|| router.windows.values().next())
-        .map(|entry| entry.tx.clone())
-        .or_else(|| router.fallback.clone())
-}
-
-/// Claims process-wide alert delivery (sound/toast) for one agent turn so N open
-/// windows do not ring or toast N times for the same state transition.
-pub fn claim_alert(addr: &str, kind: u8, turn: u64) -> bool {
-    let mut router = ROUTER.lock().unwrap();
-    let now = Instant::now();
-    // Prune stale dedup records for long-running sessions.
-    if router.last_alerts.len() > 512 {
-        router.last_alerts.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(300));
-    }
-    let key = (addr.to_owned(), kind);
-    if let Some(&(prev_turn, prev_at)) = router.last_alerts.get(&key) {
-        let duplicate = if turn > 0 && prev_turn > 0 {
-            prev_turn == turn
-        } else {
-            now.duration_since(prev_at) < Duration::from_secs(2)
-        };
-        if duplicate {
-            return false;
-        }
-    }
-    router.last_alerts.insert(key, (turn, now));
-    true
-}
-
-/// Records which terminal addresses are currently visible in an active window.
-pub fn set_looking(window_id: u64, addresses: HashSet<String>) {
-    LOOKING.with_borrow_mut(|looking| {
-        if addresses.is_empty() {
-            looking.remove(&window_id);
-        } else {
-            looking.insert(window_id, addresses);
-        }
-    });
-}
-
-/// Returns whether any active window in this process is currently displaying `addr`.
-pub fn is_looking_anywhere(addr: &str) -> bool {
-    LOOKING.with_borrow(|looking| looking.values().any(|set| set.contains(addr)))
 }
 
 /// Navigation order set by the mod that lists agents in `window_id`, with stale entries removed and new agents appended.
@@ -945,55 +719,6 @@ fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread
     (tx, worker)
 }
 
-pub fn request_window(window_id: u64, r: Request) {
-    let tx = {
-        let router = ROUTER.lock().unwrap();
-        router
-            .windows
-            .get(&window_id)
-            .map(|entry| entry.tx.clone())
-            .or_else(|| (window_id == 0).then(|| router.fallback.clone()).flatten())
-    };
-    if let Some(tx) = tx {
-        let _ = tx.try_send(r);
-    }
-}
-
-pub fn request(r: Request) {
-    if let Some(tx) = active_sender() {
-        let _ = tx.try_send(r);
-    }
-}
-
-pub fn broadcast(make: impl Fn() -> Request) {
-    let senders: Vec<async_channel::Sender<Request>> = {
-        let router = ROUTER.lock().unwrap();
-        if router.windows.is_empty() {
-            router.fallback.iter().cloned().collect()
-        } else {
-            router.windows.values().map(|entry| entry.tx.clone()).collect()
-        }
-    };
-    for tx in senders {
-        let _ = tx.try_send(make());
-    }
-}
-
-pub fn broadcast_others(except: u64, make: impl Fn() -> Request) {
-    let senders: Vec<async_channel::Sender<Request>> = {
-        let router = ROUTER.lock().unwrap();
-        router
-            .windows
-            .iter()
-            .filter(|&(&id, _)| id != except)
-            .map(|(_, entry)| entry.tx.clone())
-            .collect()
-    };
-    for tx in senders {
-        let _ = tx.try_send(make());
-    }
-}
-
 #[derive(Default)]
 struct WindowState {
     snapshot: Snapshot,
@@ -1007,8 +732,6 @@ thread_local! {
     /// Per-window snapshots, revisions, pane handles and visibility state.
     /// Window ID 0 is reserved for check mode and legacy single-window unit tests.
     static WINDOWS: RefCell<HashMap<u64, WindowState>> = RefCell::new(HashMap::new());
-    /// Active windows' currently visible terminal addresses, for cross-window alert suppression.
-    static LOOKING: RefCell<HashMap<u64, HashSet<String>>> = RefCell::new(HashMap::new());
     static SHARED: RefCell<Option<SharedStore>> = const { RefCell::new(None) };
     /// Where key commands for each loaded copy go: (window_id, copy, mod, sender).
     static COMMANDS: RefCell<Vec<(u64, u64, String, async_channel::Sender<String>)>> = const { RefCell::new(Vec::new()) };
@@ -2051,7 +1774,7 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
             .expect("herdr module is valid")
     });
     let (tx, rx) = async_channel::unbounded();
-    ROUTER.lock().unwrap().fallback = Some(tx);
+    window_router::set_fallback_sender(tx);
     rx
 }
 
@@ -2606,82 +2329,6 @@ mod tests {
         assert!(hidden.is_empty());
         COMMANDS.with_borrow_mut(Vec::clear);
         set_shown_copies(Default::default());
-    }
-
-    #[test]
-    fn window_snapshots_and_commands_stay_isolated_across_windows() {
-        std::thread::spawn(|| {
-            let (tx1, rx1) = async_channel::unbounded();
-            let (tx2, rx2) = async_channel::unbounded();
-            let w1 = register_window("main".into(), tx1);
-            let w2 = register_window("w-2".into(), tx2);
-            assert!(is_primary(w1));
-            assert!(!is_primary(w2));
-            assert_eq!(active_window_id(), Some(w2));
-
-            let reads1 = Rc::new(RefCell::new(LiveReads::default()));
-            let reads2 = Rc::new(RefCell::new(LiveReads::default()));
-            LIVE_READS.with_borrow_mut(|copies| {
-                copies.insert(101, (w1, Rc::downgrade(&reads1)));
-                copies.insert(202, (w2, Rc::downgrade(&reads2)));
-            });
-            publish_spaces_for(w1, json!([{"id": "sp1", "active": true}]));
-            publish_spaces_for(w2, json!([{"id": "sp2", "active": true}]));
-            assert_eq!(read(w1, &reads1, "spaces", |s| &s.spaces), to_host(&json!([{"id": "sp1", "active": true}])));
-            assert_eq!(read(w2, &reads2, "spaces", |s| &s.spaces), to_host(&json!([{"id": "sp2", "active": true}])));
-            assert!(!snapshot_changed(101));
-            assert!(!snapshot_changed(202));
-
-            // Updating w2 must not dirty or overwrite w1.
-            publish_spaces_for(w2, json!([{"id": "sp3", "active": true}]));
-            assert!(!snapshot_changed(101));
-            assert!(snapshot_changed(202));
-            assert_eq!(read(w1, &reads1, "spaces", |s| &s.spaces), to_host(&json!([{"id": "sp1", "active": true}])));
-
-            // Per-window mod commands reach only that window's copies.
-            let (c1_tx, c1_rx) = async_channel::unbounded();
-            let (c2_tx, c2_rx) = async_channel::unbounded();
-            COMMANDS.with_borrow_mut(|c| {
-                c.push((w1, 101, "editor".into(), c1_tx));
-                c.push((w2, 202, "editor".into(), c2_tx));
-            });
-            set_shown_copies_for(w1, [101].into());
-            set_shown_copies_for(w2, [202].into());
-            assert!(send_command_for(w1, "editor", "save"));
-            assert_eq!(c1_rx.try_recv().unwrap(), "save");
-            assert!(c2_rx.is_empty());
-
-            // Requests route cleanly to their owning window, and broadcasts reach both.
-            // Ignore any unrelated Request::Refresh broadcast by parallel tests calling set_shared().
-            let drain = |rx: &async_channel::Receiver<Request>| {
-                let mut out = Vec::new();
-                while let Ok(req) = rx.try_recv() {
-                    out.push(req);
-                }
-                out
-            };
-            let _ = drain(&rx1);
-            let _ = drain(&rx2);
-            request_window(w1, Request::SetWindowTitle(Some("only-w1".into())));
-            assert!(drain(&rx1).iter().any(|r| matches!(r, Request::SetWindowTitle(Some(t)) if t == "only-w1")));
-            assert!(!drain(&rx2).iter().any(|r| matches!(r, Request::SetWindowTitle(Some(t)) if t == "only-w1")));
-            broadcast(|| Request::SyncDocuments);
-            assert!(drain(&rx1).iter().any(|r| matches!(r, Request::SyncDocuments)));
-            assert!(drain(&rx2).iter().any(|r| matches!(r, Request::SyncDocuments)));
-
-            // Alert claims deduplicate by (terminal, kind, turn).
-            assert!(claim_alert("t-dedup", 1, 7));
-            assert!(!claim_alert("t-dedup", 1, 7));
-            assert!(claim_alert("t-dedup", 1, 8));
-
-            // Closing primary promotes the surviving window.
-            unregister_window(w1);
-            assert!(window_sender(w1).is_none());
-            assert!(window_sender(w2).is_some());
-            assert!(is_primary(w2));
-            unregister_window(w2);
-            assert!(window_sender(w2).is_none());
-        }).join().unwrap();
     }
 
     #[cfg(unix)]

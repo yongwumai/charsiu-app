@@ -31,12 +31,12 @@ git config rerere.enabled true
 | 模块 | 主要改动内容 | 涉及核心文件 | 冲突风险 |
 | --- | --- | --- | --- |
 | 品牌与运行隔离 | 配置目录 `~/.config/merdr-app`、控制套接字 `merdr.sock`、`/Applications/Merdr.app`、`~/.local/bin/merdr` | `src/mods.rs`、`src/control.rs`、`src/core_bin/cli_link.rs`、`src/main.rs`、`src/macos.rs`、`src/setup.rs` | 中 |
-| 单窗单 Space 多窗 | `space_per_window` 默认开启、多窗路由、`window_open` 状态、`app-windows.json` 持久化、`window-new` 选择器 | `src/window.rs`、`src/mods.rs`、`src/place.rs`、`src/control.rs`、`src/settings.rs`、`defaults/mods/window-new/*` | **高** |
-| 历史 Space 恢复/清理 | `space.reopen`、`space.forget`、`recentSpaces()` API 与多窗历史同步 | `src/model.rs`、`src/window.rs`、`src/mods.rs`、`src/commands.rs`、`defaults/herdr.d.ts`、`api/herdr.d.ts` | 中 |
+| 单窗单 Space 多窗 | `space_per_window` 默认开启、多窗路由、`window_open` 状态、`app-windows.json` 持久化、`window-new` 选择器 | `src/window/merdr_multi_window.rs`、`src/mods/window_router.rs`（主文件薄挂载：`src/window.rs`、`src/mods.rs`）、`src/place.rs`、`src/control.rs`、`src/settings.rs`、`defaults/mods/window-new/*` | 中（已模块化抽离） |
+| 历史 Space 恢复/清理 | `space.reopen`、`space.forget`、`recentSpaces()` API 与多窗历史同步 | `src/window/merdr_reopen.rs`（主文件薄挂载：`src/window.rs`）、`src/model.rs`、`src/mods.rs`、`src/commands.rs`、`defaults/herdr.d.ts`、`api/herdr.d.ts` | 低-中 |
 | 侧栏文件树与快捷键 | 默认布局左侧常驻 `sidebar-files`、`Cmd+N` 绑定 `window.new`、Merdr 快捷键基线 | `defaults/layouts/main.json`、`defaults/keys*.json`、`src/keys/shipped/merdr-v1-*.json` | 低 |
 | 只读大页面文件预览 | 独立 `file-preview` Mod（一文件一 Tab + 去重、页内搜索、软换行、Markdown 切换、热刷新）及标签/标题栏适配 | `defaults/mods/file-preview/*`、`defaults/mods/files/main.js`、`defaults/mods/sheet-tabs/main.js`、`defaults/mods/sheet-pane/main.js`、`defaults/mods/tabs/main.js`、`defaults/mods/pane/main.js`、`defaults/mods/terminals-pane/main.js` | 低 |
 | 构建签名与发布 | 独立 macOS 安装脚本、Developer ID 签名与公证 DMG 打包脚本、独立 GitHub Actions 发布流 | `scripts/install-macos-merdr`、`scripts/release-macos-merdr-dmg`、`.github/workflows/merdr-release.yml` | 极低（独立文件） |
-| 回归测试与维护工具 | 多窗/恢复/预览单测、上游同步辅助脚本、本文档 | `src/window.rs`、`src/mods/render_tests.rs`、`scripts/files.test.ts`、`scripts/sync-upstream-merdr`、`docs/merdr-maintenance.md` | 低 |
+| 回归测试与维护工具 | 多窗/恢复/预览单测、上游同步辅助脚本、本文档 | `src/window/merdr_tests.rs`、`src/mods/window_router.rs`、`src/mods/render_tests.rs`、`scripts/files.test.ts`、`scripts/sync-upstream-merdr`、`docs/merdr-maintenance.md` | 极低（独立文件） |
 
 ---
 
@@ -72,7 +72,7 @@ git checkout master-merdr
 
 合并冲突解决后，重点核对以下容易发生“静默语义回归”的位置：
 
-1. **`src/window.rs` 终端创建与路由**：确认 `space.new`、跨 Space `tab.new`（含终端 Tab 与 Mod Tab）仍遵循 `space_per_window` 路由；确认 `space.reopen` 使用的 `spawn` 路径正常编译运行。
+1. **`src/window.rs` 与 `src/window/merdr_*.rs` 终端创建与路由**：确认 `space.new`、跨 Space `tab.new`（含终端 Tab 与 Mod Tab）仍遵循 `space_per_window` 路由；确认 `src/window/merdr_reopen.rs` 中 `space.reopen` 使用的 `spawn` 路径正常编译运行。
 2. **`src/window.rs` 上游新增单窗测试**：Merdr 默认 `Person::default().space_per_window == true`，上游新增的测试如果直接在同一窗口反复 `space.select`，通常需要在测试初始化处补充 `this.person.space_per_window = false;`。
 3. **`src/control.rs`**：确认 `--window <id>` 路由与上游最新超时/命令逻辑同时保留。
 4. **`defaults/herdr.d.ts` 与 `api/herdr.d.ts`**：
@@ -115,4 +115,4 @@ bash scripts/install-macos-merdr
 2. **必须改 Rust 核心时，尽量“独立模块 + 薄挂载点”**：新增 Rust 能力单独建文件（如 `src/window/merdr_*.rs`、`src/mods/window_router.rs`），在 `src/window.rs` / `src/mods.rs` 主文件仅保留最小调用入口。
 3. **脚本、CI 与文档全部使用 `merdr` 独立命名**：不修改上游 `scripts/install-macos`、`.github/workflows/release.yml` 等文件，避免无意义的构建配置冲突。
 4. **每个核心自有功能附带回归测试**：同步上游后靠 `cargo test --locked -p herdr-app` 第一时间发现破坏。
-5. **第二阶段演进（后续按需执行）**：待开发节奏允许时，将 `src/window.rs` 中 Merdr 独有的多窗方法、`reopen_space` 实现及对应测试逐步抽离到 `src/window/merdr_*.rs` 子模块，进一步压缩核心冲突面。
+5. **第二阶段演进（已完成）**：已将 Merdr 独有的多窗路由（`src/window/merdr_multi_window.rs`）、历史 Space 重开/遗忘（`src/window/merdr_reopen.rs`）、专项回归测试（`src/window/merdr_tests.rs`）及多窗路由器（`src/mods/window_router.rs`）抽离为独立子模块，`src/window.rs` 与 `src/mods.rs` 仅保留薄挂载点与必要的字段/钩子。后续新增 Rust 能力继续沿用该子模块组织方式。
