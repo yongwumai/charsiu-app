@@ -12,39 +12,43 @@ cargo build --release --locked --bin herdr-app
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 version="${version:-0.1.21}"
 
-# 首次从旧版 Merdr 迁移到 Wakin 时，完整复制用户配置目录（跳过旧 socket），不改动原有目录。
-config_dir="$HOME/.config/wakin-app"
-legacy_config_dir="$HOME/.config/merdr-app"
-if [[ ! -d "$config_dir" && -d "$legacy_config_dir" ]]; then
-    mkdir -p "$config_dir"
-    tar -C "$legacy_config_dir" --exclude='merdr.sock' --exclude='wakin.sock' -cf - . | tar -C "$config_dir" -xf -
-    echo "Migrated config from $legacy_config_dir to $config_dir."
+# 首次从旧版 Wakin / Merdr 迁移到 Mumi 时，完整复制用户配置目录（跳过旧 socket），不改动原有目录。
+config_dir="$HOME/.config/mumi-app"
+if [[ ! -d "$config_dir" ]]; then
+    for legacy_config_dir in "$HOME/.config/wakin-app" "$HOME/.config/merdr-app"; do
+        if [[ -d "$legacy_config_dir" ]]; then
+            mkdir -p "$config_dir"
+            tar -C "$legacy_config_dir" --exclude='merdr.sock' --exclude='wakin.sock' --exclude='mumi.sock' -cf - . | tar -C "$config_dir" -xf -
+            echo "Migrated config from $legacy_config_dir to $config_dir."
+            break
+        fi
+    done
 fi
 
-app="/Applications/Wakin.app"
+app="/Applications/Mumi.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$HOME/.local/bin"
 
-# 原子替换可执行文件，避免升级覆盖时影响正在运行的 Wakin。
-cp target/release/herdr-app "$app/Contents/MacOS/Wakin.new"
-mv -f "$app/Contents/MacOS/Wakin.new" "$app/Contents/MacOS/Wakin"
-chmod +x "$app/Contents/MacOS/Wakin"
-cp assets/icons/Herdr.icns "$app/Contents/Resources/Wakin.icns"
+# 原子替换可执行文件，避免升级覆盖时影响正在运行的 Mumi。
+cp target/release/herdr-app "$app/Contents/MacOS/Mumi.new"
+mv -f "$app/Contents/MacOS/Mumi.new" "$app/Contents/MacOS/Mumi"
+chmod +x "$app/Contents/MacOS/Mumi"
+cp assets/icons/Herdr.icns "$app/Contents/Resources/Mumi.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleExecutable</key><string>Wakin</string>
-    <key>CFBundleIdentifier</key><string>dev.wakin.app</string>
-    <key>CFBundleName</key><string>Wakin</string>
-    <key>CFBundleDisplayName</key><string>Wakin</string>
-    <key>CFBundleIconFile</key><string>Wakin</string>
+    <key>CFBundleExecutable</key><string>Mumi</string>
+    <key>CFBundleIdentifier</key><string>dev.mumi.app</string>
+    <key>CFBundleName</key><string>Mumi</string>
+    <key>CFBundleDisplayName</key><string>Mumi</string>
+    <key>CFBundleIconFile</key><string>Mumi</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${version}</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Wakin can use the microphone, for example for voice input.</string>
-    <key>NSCameraUsageDescription</key><string>Terminal programs running in Wakin can use the camera.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Wakin can use AppleScript to control other apps.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Mumi can use the microphone, for example for voice input.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Mumi can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Mumi can use AppleScript to control other apps.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSEnvironment</key><dict/></dict></plist>
@@ -55,7 +59,7 @@ PLIST
 
 # 优先使用环境变量或本机私有配置中的固定签名证书（避免 ad-hoc 签名每次重编译改变 CDHash 导致 TCC 反复弹窗），
 # 未配置时回退 ad-hoc 签名以保持仓库脚本对其他开发者的通用性。
-sign_identity="${WAKIN_SIGN_IDENTITY:-}"
+sign_identity="${MUMI_SIGN_IDENTITY:-${WAKIN_SIGN_IDENTITY:-}}"
 sign_file="$config_dir/sign-identity"
 if [[ -z "$sign_identity" && -f "$sign_file" ]]; then
     sign_identity="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$sign_file")"
@@ -73,13 +77,13 @@ else
     sign_summary="ad-hoc (-)"
 fi
 
-# 仅维护 ~/.local/bin/wakin，不触碰上游 ~/.local/bin/herdr-app。
-ln -sfn "$app/Contents/MacOS/Wakin" "$HOME/.local/bin/wakin"
-# 同步更新全局 Agent Skill，确保 agy / Claude / Codex 随时掌握最新的 wakin 分屏与窗口控制命令。
-if [[ -f "skills/wakin/SKILL.md" ]]; then
-    mkdir -p "$HOME/.agents/skills/wakin"
-    cp "skills/wakin/SKILL.md" "$HOME/.agents/skills/wakin/SKILL.md"
+# 仅维护 ~/.local/bin/mumi，不触碰上游 ~/.local/bin/herdr-app。
+ln -sfn "$app/Contents/MacOS/Mumi" "$HOME/.local/bin/mumi"
+# 同步更新全局 Agent Skill，确保 agy / Claude / Codex / Pi 随时掌握最新的 mumi 分屏与窗口控制命令。
+if [[ -f "skills/mumi/SKILL.md" ]]; then
+    mkdir -p "$HOME/.agents/skills/mumi"
+    cp "skills/mumi/SKILL.md" "$HOME/.agents/skills/mumi/SKILL.md"
 fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 
-echo "Installed $app (sign: $sign_summary, CLI: $HOME/.local/bin/wakin, config: $config_dir)."
+echo "Installed $app (sign: $sign_summary, CLI: $HOME/.local/bin/mumi, config: $config_dir)."

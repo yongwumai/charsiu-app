@@ -3,12 +3,12 @@
 use std::io;
 use std::path::Path;
 
-fn wakin_bundle(exe: &Path) -> bool {
-    exe.is_absolute() && exe.ends_with("Wakin.app/Contents/MacOS/Wakin")
+fn mumi_bundle(exe: &Path) -> bool {
+    exe.is_absolute() && exe.ends_with("Mumi.app/Contents/MacOS/Mumi")
 }
 
 fn installed_bundle(exe: &Path) -> bool {
-    wakin_bundle(exe)
+    mumi_bundle(exe)
         && !exe.starts_with("/Volumes")
         && !exe.components().any(|c| c.as_os_str() == "AppTranslocation" || c.as_os_str() == "target")
 }
@@ -17,8 +17,8 @@ pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
     if !installed_bundle(exe) {
         return Ok(());
     }
-    // 独立写入 ~/.local/bin/wakin，避免覆盖上游 Herdr.app 的 ~/.local/bin/herdr-app。
-    let link = home.join(".local/bin/wakin");
+    // 独立写入 ~/.local/bin/mumi，避免覆盖上游 Herdr.app 的 ~/.local/bin/herdr-app。
+    let link = home.join(".local/bin/mumi");
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = std::fs::read_link(&link)?;
@@ -26,7 +26,7 @@ pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
                 return Ok(());
             }
             let resolved = if target.is_absolute() { target } else { link.parent().unwrap().join(target) };
-            if !wakin_bundle(&resolved) {
+            if !mumi_bundle(&resolved) {
                 return Ok(());
             }
             std::fs::remove_file(&link)?;
@@ -46,11 +46,11 @@ mod tests {
 
     #[test]
     fn repairs_only_our_cli_link() {
-        let home = std::env::temp_dir().join(format!("wakin-cli-link-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("mumi-cli-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        let exe = home.join("Applications/Wakin.app/Contents/MacOS/Wakin");
-        let link = home.join(".local/bin/wakin");
+        let exe = home.join("Applications/Mumi.app/Contents/MacOS/Mumi");
+        let link = home.join(".local/bin/mumi");
         let herdr_link = home.join(".local/bin/herdr-app");
         std::fs::create_dir_all(herdr_link.parent().unwrap()).unwrap();
         std::fs::write(&herdr_link, "upstream herdr cli").unwrap();
@@ -63,17 +63,17 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
 
         for old in [
-            home.join("old/Wakin.app/Contents/MacOS/Wakin"),
-            "../../Applications/Wakin.app/Contents/MacOS/Wakin".into(),
-            "/Volumes/Wakin/Wakin.app/Contents/MacOS/Wakin".into(),
-            "/private/var/folders/AppTranslocation/old/d/Wakin.app/Contents/MacOS/Wakin".into(),
+            home.join("old/Mumi.app/Contents/MacOS/Mumi"),
+            "../../Applications/Mumi.app/Contents/MacOS/Mumi".into(),
+            "/Volumes/Mumi/Mumi.app/Contents/MacOS/Mumi".into(),
+            "/private/var/folders/AppTranslocation/old/d/Mumi.app/Contents/MacOS/Mumi".into(),
         ] {
             std::fs::remove_file(&link).unwrap();
             symlink(old, &link).unwrap();
             ensure(&home, &exe).unwrap();
             assert_eq!(std::fs::read_link(&link).unwrap(), exe);
         }
-        let old = home.join("previous/Wakin.app/Contents/MacOS/Wakin");
+        let old = home.join("previous/Mumi.app/Contents/MacOS/Mumi");
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         std::fs::write(&old, "previous executable").unwrap();
         std::fs::remove_file(&link).unwrap();
@@ -94,12 +94,12 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
 
         for skipped in [
-            "/Volumes/Wakin/Wakin.app/Contents/MacOS/Wakin",
-            "/private/var/folders/AppTranslocation/random/d/Wakin.app/Contents/MacOS/Wakin",
-            "/work/target/debug/Wakin.app/Contents/MacOS/Wakin",
+            "/Volumes/Mumi/Mumi.app/Contents/MacOS/Mumi",
+            "/private/var/folders/AppTranslocation/random/d/Mumi.app/Contents/MacOS/Mumi",
+            "/work/target/debug/Mumi.app/Contents/MacOS/Mumi",
             "/work/target/debug/herdr-app",
             "/Applications/Herdr.app/Contents/MacOS/Herdr",
-            "/Applications/Other.app/Contents/MacOS/Wakin",
+            "/Applications/Other.app/Contents/MacOS/Mumi",
         ] {
             ensure(&home, Path::new(skipped)).unwrap();
             assert!(link.symlink_metadata().is_err(), "{skipped}");

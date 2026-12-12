@@ -1,23 +1,23 @@
 #!/bin/bash
 set -euo pipefail
 
-# Wakin 上游同步辅助脚本：检查 upstream/master 与发布标签、安全快进只读 master 镜像、
+# Mumi 上游同步辅助脚本：检查 upstream/master 与发布标签、安全快进只读 master 镜像、
 # 以及在非 master 分支发起 --no-commit 合并（不自动 commit 或 push）。
 
 usage() {
   cat <<'EOF'
 用法:
-  ./scripts/sync-upstream-wakin [--status]
+  ./scripts/sync-upstream-mumi [--status]
       拉取 upstream 与 origin，展示 master 是否可快进、未合并的上游 Release 标签与提交列表。
 
-  ./scripts/sync-upstream-wakin --sync-master
+  ./scripts/sync-upstream-mumi --sync-master
       拉取 upstream 并快进本地只读 master 分支到 upstream/master（若本地 master 有分叉则拒绝）。
 
-  ./scripts/sync-upstream-wakin --merge <ref>
+  ./scripts/sync-upstream-mumi --merge <ref>
       在当前非 master 分支上执行 `git merge --no-commit <ref>`（如 `--merge v0.1.22` 或 `--merge master`），
       由人工或 Agent 核对冲突与测试后再手动提交。
 
-  ./scripts/sync-upstream-wakin -h | --help
+  ./scripts/sync-upstream-mumi -h | --help
       显示此帮助信息。
 EOF
 }
@@ -94,7 +94,7 @@ case "$mode" in
         behind="$(git rev-list --count master..upstream/master)"
         echo "本地 master 镜像: 落后 upstream/master ${behind} 个提交（可安全快进）"
       else
-        echo "警告: 本地 master 与 upstream/master 存在分叉！请勿在 master 提交 Wakin 改动。"
+        echo "警告: 本地 master 与 upstream/master 存在分叉！请勿在 master 提交 Mumi 改动。"
       fi
     else
       echo "本地尚无 master 分支（可运行 --sync-master 创建镜像）。"
@@ -148,7 +148,7 @@ case "$mode" in
   merge)
     current_branch="$(git rev-parse --abbrev-ref HEAD)"
     if [[ "$current_branch" == "master" ]]; then
-      echo "错误: 当前位于只读镜像分支 master，请先切换到 master-wakin 或功能分支再合并。" >&2
+      echo "错误: 当前位于只读镜像分支 master，请先切换到 master-mumi 或功能分支再合并。" >&2
       exit 1
     fi
 
@@ -177,7 +177,7 @@ case "$mode" in
     fi
     cat <<'EOF'
   1. git diff --check
-  2. 核对 docs/wakin-maintenance.md 第 3 节语义复核清单（window.rs / control.rs / api_lock / 单窗测试）
+  2. 核对 docs/mumi-maintenance.md 第 3 节语义复核清单（window.rs / control.rs / api_lock / 单窗测试）
   3. 如 defaults/herdr.d.ts 有新增声明，运行:
      cargo test --locked -p herdr-app --test api_lock update_api_baseline -- --ignored --nocapture
   4. cargo test --locked -p herdr-app

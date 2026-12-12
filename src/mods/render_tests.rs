@@ -268,7 +268,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                     let target_root = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned));
                     let stdout = if target_root.as_deref() == Some("/fixture/large-project") {
                         let mut buf = String::with_capacity(420_000);
-                        buf.push_str("README.md\0src/window/wakin_multi_window.rs\0");
+                        buf.push_str("README.md\0src/window/mumi_multi_window.rs\0");
                         for i in 0..7998 {
                             use std::fmt::Write as _;
                             let _ = write!(
@@ -281,7 +281,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                         }
                         buf
                     } else {
-                        "README.md\u{0}src/main.rs\u{0}src/window/wakin_multi_window.rs\u{0}".into()
+                        "README.md\u{0}src/main.rs\u{0}src/window/mumi_multi_window.rs\u{0}".into()
                     };
                     Some(json!({"code":0,"stdout":stdout,"stderr":""}))
                 }
@@ -2319,12 +2319,12 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
         "Open in space (1)",
         "Workspace files (3)",
         "README.md",
-        "wakin_multi_window.rs",
+        "mumi_multi_window.rs",
     ] {
         assert!(tree1.contains(needle), "missing {needle}: {tree1}");
     }
 
-    // 2. 模糊筛选 "wmw" 并激活首项：新建 file-preview 只读 Tab 并关闭弹窗。
+    // 2. 模糊筛选 "mmw" 并激活首项：新建 file-preview 只读 Tab 并关闭弹窗。
     let calls2 = Rc::new(RefCell::new(Calls::default()));
     let policy2 = Policy::new()
         .with_storage_path(staged.0.join("store-file-open-2.json"))
@@ -2333,7 +2333,7 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
         .unwrap();
     let root2 = staged.wrapper(
         "mods/file-open",
-        "cx.timer.after(20, cx => { this.filter = 'wmw'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
+        "cx.timer.after(20, cx => { this.filter = 'mmw'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
     );
     let window2 = cx.add_window(|_, _| Empty);
     let _session2 = window2
@@ -2354,9 +2354,9 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
                 && args.first() == Some(&json!("tab.new"))
                 && args.get(1).and_then(|v| v.get("mod")) == Some(&json!("file-preview"))
                 && args.get(1).and_then(|v| v.get("props")).and_then(|p| p.get("path"))
-                    == Some(&json!("/fixture/project/src/window/wakin_multi_window.rs"))
+                    == Some(&json!("/fixture/project/src/window/mumi_multi_window.rs"))
         }),
-        "expected tab.new for wakin_multi_window.rs: {effects2:?}"
+        "expected tab.new for mumi_multi_window.rs: {effects2:?}"
     );
     assert!(effects2.iter().any(|(name, _)| name == "closeOverlay"), "expected closeOverlay: {effects2:?}");
 
@@ -2467,7 +2467,7 @@ fn file_open_large_repo_filters_without_interrupt(cx: &mut TestAppContext) {
         .unwrap();
     let root = staged.wrapper(
         "mods/file-open",
-        "cx.timer.after(30, cx => { this.filter = 'a'; cx.notify(); }); cx.timer.after(60, cx => { this.filter = 'wmw'; cx.notify(); });",
+        "cx.timer.after(30, cx => { this.filter = 'a'; cx.notify(); }); cx.timer.after(60, cx => { this.filter = 'mmw'; cx.notify(); });",
     );
     let window = cx.add_window(|_, _| Empty);
     let mut session = window
@@ -2476,7 +2476,7 @@ fn file_open_large_repo_filters_without_interrupt(cx: &mut TestAppContext) {
         })
         .unwrap();
     cx.run_until_parked();
-    // 推进时钟让 8000 条索引的分片 timer 完成，并触发两次筛选重绘（'a' 全量高命中 + 'wmw' 模糊子序列）。
+    // 推进时钟让 8000 条索引的分片 timer 完成，并触发两次筛选重绘（'a' 全量高命中 + 'mmw' 模糊子序列）。
     for _ in 0..8 {
         cx.executor().advance_clock(std::time::Duration::from_millis(10));
         cx.run_until_parked();
@@ -2492,5 +2492,5 @@ fn file_open_large_repo_filters_without_interrupt(cx: &mut TestAppContext) {
     assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
     assert!(!tree.contains("interrupted"), "unexpected QuickJS interrupt on 8000-file repo: {tree}");
     assert!(tree.contains("8000 files"), "expected 8000 indexed files footer: {tree}");
-    assert!(tree.contains("wakin_multi_window.rs"), "expected fuzzy match result: {tree}");
+    assert!(tree.contains("mumi_multi_window.rs"), "expected fuzzy match result: {tree}");
 }

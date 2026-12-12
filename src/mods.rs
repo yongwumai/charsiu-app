@@ -63,14 +63,15 @@ pub fn note_fonts(cx: &gpui::App) {
     *FONTS.lock().unwrap() = names;
 }
 
-/// The app's home: `$WAKIN_APP_HOME`, `$MERDR_APP_HOME` (legacy), or `$HERDR_APP_HOME` (tests, experiments), else
-/// `$XDG_CONFIG_HOME/wakin-app`, else `~/.config/wakin-app`, on every OS.
+/// The app's home: `$MUMI_APP_HOME`, `$WAKIN_APP_HOME` (legacy), `$MERDR_APP_HOME` (legacy), or `$HERDR_APP_HOME` (tests, experiments), else
+/// `$XDG_CONFIG_HOME/mumi-app`, else `~/.config/mumi-app`, on every OS.
 pub fn app_dir() -> PathBuf {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("WAKIN_APP_HOME")
+    env("MUMI_APP_HOME")
+        .or_else(|| env("WAKIN_APP_HOME"))
         .or_else(|| env("MERDR_APP_HOME"))
         .or_else(|| env("HERDR_APP_HOME"))
-        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("wakin-app"))
+        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("mumi-app"))
 }
 
 pub fn mods_dir() -> PathBuf {

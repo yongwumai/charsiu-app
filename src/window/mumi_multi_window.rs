@@ -1,4 +1,4 @@
-//! Wakin 多窗口与单窗单 Space（`space_per_window`）路由逻辑。
+//! Mumi 多窗口与单窗单 Space（`space_per_window`）路由逻辑。
 //!
 //! 从 `src/window.rs` 抽离，降低与上游 Herdr 同步时的核心文件冲突面。
 
@@ -61,7 +61,7 @@ impl AppWindow {
         }
     }
 
-    /// 计算当前窗口应显示的标题（自定义标题优先，其次当前 Space 名，默认 `Wakin`）。
+    /// 计算当前窗口应显示的标题（自定义标题优先，其次当前 Space 名，默认 `Mumi`）。
     pub(super) fn desired_window_title(&self) -> String {
         if let Some(custom) = &self.custom_title {
             return custom.clone();
@@ -69,10 +69,10 @@ impl AppWindow {
         if let Some(space) = self.model.active_space() {
             let name = self.model.space_name(space, &home());
             if !name.is_empty() {
-                return format!("{name} — Wakin");
+                return format!("{name} — Mumi");
             }
         }
-        "Wakin".into()
+        "Mumi".into()
     }
 
     /// 标题发生变化时同步更新系统窗口标题，避免每帧重复调用平台接口。
@@ -675,8 +675,8 @@ impl AppWindow {
         }
     }
 
-    /// 处理 Wakin 扩展的跨窗口 `Request` 消息。
-    pub(super) fn handle_wakin_request(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+    /// 处理 Mumi 扩展的跨窗口 `Request` 消息。
+    pub(super) fn handle_mumi_request(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             Request::SyncDocuments => self.flush_documents(true, window, cx),
             Request::RefreshLook => {
@@ -738,11 +738,11 @@ impl AppWindow {
                     window.remove_window();
                 }
             }
-            _ => unreachable!("non-wakin request routed to handle_wakin_request"),
+            _ => unreachable!("non-mumi request routed to handle_mumi_request"),
         }
     }
 
-    /// 返回当前窗口的摘要信息（供 `wakin windows` 控制协议查询）。
+    /// 返回当前窗口的摘要信息（供 `mumi windows` 控制协议查询）。
     pub(super) fn window_summary_json(&self) -> Value {
         let space_name = self.model.active_space().map(|s| self.model.space_name(s, &home()));
         json!({
@@ -798,7 +798,7 @@ impl AppWindow {
         let Some(pane_id) = self.model.pane_of(&tid) else {
             if strict {
                 let _ = reply.send(json!({
-                    "error": format!("current terminal {tid:?} is not in any Wakin pane"),
+                    "error": format!("current terminal {tid:?} is not in any Mumi pane"),
                 }));
                 return None;
             }
