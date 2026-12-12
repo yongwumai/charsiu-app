@@ -156,7 +156,7 @@ app="$work/Charsiu.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$prebuilt_bin" "$app/Contents/MacOS/Charsiu"
 chmod +x "$app/Contents/MacOS/Charsiu"
-cp assets/icons/Herdr.icns "$app/Contents/Resources/Charsiu.icns"
+cp assets/icons/Charsiu.icns "$app/Contents/Resources/Charsiu.icns"
 cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -201,7 +201,7 @@ ditto "$app" "$work/dmg-src/Charsiu.app"
 if command -v create-dmg >/dev/null 2>&1 && [[ -f "distribution/macos/dmg/background.png" && -f "distribution/macos/dmg/background@2x.png" ]]; then
     tiffutil -cathidpicheck "distribution/macos/dmg/background.png" \
         "distribution/macos/dmg/background@2x.png" -out "$work/background.tiff"
-    create-dmg --volname Charsiu --volicon "assets/icons/Herdr.icns" \
+    create-dmg --volname Charsiu --volicon "assets/icons/Charsiu.icns" \
         --window-size 660 400 --background "$work/background.tiff" \
         --icon-size 128 --icon Charsiu.app 165 190 --hide-extension Charsiu.app \
         --app-drop-link 495 190 "$dmg" "$work/dmg-src"

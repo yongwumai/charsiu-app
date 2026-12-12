@@ -30,7 +30,7 @@ git config rerere.enabled true
 
 | 模块 | 主要改动内容 | 涉及核心文件 | 冲突风险 |
 | --- | --- | --- | --- |
-| 品牌与运行隔离 | 配置目录 `~/.config/charsiu-app`、控制套接字 `charsiu.sock`、`/Applications/Charsiu.app`、`~/.local/bin/charsiu` | `src/mods.rs`、`src/control.rs`、`src/core_bin/cli_link.rs`、`src/main.rs`、`src/macos.rs`、`src/setup.rs` | 中 |
+| 品牌与运行隔离 | 配置目录 `~/.config/charsiu-app`、控制套接字 `charsiu.sock`、`/Applications/Charsiu.app`、`~/.local/bin/charsiu`、独立像素风叉烧饭图标（`Charsiu.icns` / `charsiu-ui-icon.png` / `charsiu-app.ico`） | `src/mods.rs`、`src/control.rs`、`src/core_bin/cli_link.rs`、`src/main.rs`、`src/macos.rs`、`src/setup.rs`、`build.rs`、`assets/icons/Charsiu.icns`、`assets/icons/charsiu-ui-icon.png`、`assets/icons/charsiu-app.ico` | 中 |
 | 单窗单 Space 多窗 | `space_per_window` 默认开启、多窗路由、`window_open` 状态、`app-windows.json` 持久化（含已关窗 Space 归档与重启不弹回）、`window-new` 选择器 | `src/window/charsiu_multi_window.rs`、`src/mods/window_router.rs`（主文件薄挂载：`src/window.rs`、`src/mods.rs`）、`src/place.rs`、`src/mirror.rs`、`src/control.rs`、`src/settings.rs`、`defaults/mods/window-new/*` | 中（已模块化抽离） |
 | 历史 Space 恢复/清理 | `space.reopen`、`space.forget`、`recentSpaces()` API 与多窗历史同步（含窗口位置与布局恢复） | `src/window/charsiu_reopen.rs`（主文件薄挂载：`src/window.rs`）、`src/model.rs`、`src/mods.rs`、`src/commands.rs`、`defaults/herdr.d.ts`、`api/herdr.d.ts` | 低-中 |
 | 侧栏文件树、快速打开与快捷键 | 默认布局左侧常驻 `sidebar-files`、`Cmd+N` 绑定 `window.new`、`Cmd+O` 快速打开文件弹窗（`file-open`）、Charsiu 快捷键基线 | `defaults/layouts/main.json`、`defaults/keys*.json`、`defaults/mods/file-open/*`、`src/keys/shipped/charsiu-v*.json`、`src/macos.rs` | 低 |
