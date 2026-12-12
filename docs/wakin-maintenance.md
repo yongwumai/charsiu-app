@@ -9,8 +9,8 @@
 | 分支 | 定位 | 规则 |
 | --- | --- | --- |
 | `master` | 上游 `upstream/master` 只读镜像 | **严禁直接提交 Wakin 改动**；只通过 fast-forward 同步 `upstream/master`，同步后再推 `origin/master` |
-| `master-merdr` | Wakin 长期集成与发布主干（保留既有分支名） | 所有自有功能合入此分支；按上游 Release Tag（或稳定提交）定期 `git merge` 同步上游；基于此分支打 `wakin-v*` 发布标签 |
-| `feature/*` | 功能开发分支（如 `feature/merdr-multi-window`） | 日常新功能开发与验证，完成后合入 `master-merdr` |
+| `master-wakin` | Wakin 长期集成与发布主干 | 所有自有功能合入此分支；按上游 Release Tag（或稳定提交）定期 `git merge` 同步上游；基于此分支打 `wakin-v*` 发布标签 |
+| `feature/*` | 功能开发分支（如 `feature/wakin-multi-window`） | 日常新功能开发与验证，完成后合入 `master-wakin` |
 
 ### 本地一次性 Git 配置
 
@@ -60,10 +60,10 @@ git config rerere.enabled true
 git push origin master
 ```
 
-### 步骤 3：在 `master-merdr` 上发起非自动提交合并
+### 步骤 3：在 `master-wakin` 上发起非自动提交合并
 
 ```bash
-git checkout master-merdr
+git checkout master-wakin
 ./scripts/sync-upstream-wakin --merge v0.1.22
 # 或合并最新上游主干：
 # ./scripts/sync-upstream-wakin --merge master
@@ -98,8 +98,8 @@ cargo test --locked -p herdr-app
 确认全部通过后提交并推送：
 
 ```bash
-git commit -m "merge: sync master (herdr v0.1.22) into master-merdr"
-git push origin master-merdr
+git commit -m "merge: sync master (herdr v0.1.22) into master-wakin"
+git push origin master-wakin
 ```
 
 本地构建安装验证（不中断正在运行的 Wakin 进程，安装后手动重启生效）：

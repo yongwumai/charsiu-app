@@ -1,6 +1,6 @@
 ---
 name: wakin
-description: "控制 Wakin 桌面终端窗口与分屏（pane/tab/space/window）：在当前窗格右侧或下方分屏、在分屏中启动另一个 AI Agent（如 agy/claude/codex）或命令行任务、打开 file-preview 只读文件预览、新建 Tab/Space 窗口、查看当前窗口与窗格布局。当用户要求分屏、开 pane、在旁边起一个新终端或新模型开发、切换/管理 Wakin 窗口，或环境中存在 WAKIN_ENV=1 / HC_TERMINAL_ID 时使用；切勿因 TERM_PROGRAM=ghostty 误判为普通 Ghostty 无法分屏。"
+description: "控制 Wakin 桌面终端窗口与分屏（pane/tab/space/window）：在当前窗格右侧或下方分屏、在分屏中启动另一个 AI Agent（如 agy/claude/codex/pi）或命令行任务、打开 file-preview 只读文件预览、新建 Tab/Space 窗口、查看当前窗口与窗格布局。当用户要求分屏、开 pane、在旁边起一个新终端或新模型开发、切换/管理 Wakin 窗口，或环境中存在 WAKIN_ENV=1 / HC_TERMINAL_ID 时使用；切勿因 TERM_PROGRAM=ghostty 误判为普通 Ghostty 无法分屏。"
 metadata:
   requires:
     bins: ["wakin"]
@@ -34,19 +34,24 @@ metadata:
 ```sh
 # 在当前 pane 右侧开分屏并启动新 Agent（推荐用 zsh -lic 包一层：加载登录 PATH，且退出后保留交互 shell）
 wakin --current do pane.split --direction right --argv '["zsh","-lic","agy --model <model>; exec zsh -i"]'
+wakin --current do pane.split --direction right --argv '["zsh","-lic","pi --model <provider>/<model>; exec zsh -i"]'
 
 # 在当前 pane 下方开分屏（仅开空白 shell）
 wakin --current do pane.split --direction down
 ```
 
 - `pane.split` 会把 `--argv` 原样传给 `herdr-core` 执行，**不会**自动包 shell；如果不希望命令结束后 pane 自动关闭，用 `["zsh","-lic","<cmd>; exec zsh -i"]`。
-- 启动特定 AI CLI（如 `agy`、`claude`、`codex`）前，如不确定模型名或非交互/首条 prompt 参数，先查 `<cli> --help` 或 `<cli> models` 核实真实参数再启动。
+- 启动特定 AI CLI（如 `agy`、`claude`、`codex`、`pi`）前，如不确定模型名或非交互/首条 prompt 参数，先查 `<cli> --help`、`agy models` 或 `pi --list-models` 核实真实参数再启动。
 - 成功时返回 JSON：`{ "pane": "p...", "terminal": "t..." }`。
 
-### 3.2 在右侧分屏打开只读文件预览（`file-preview` Mod）
+### 3.2 打开只读文件预览（`file-preview` Mod）
 
 ```sh
+# 在当前 pane 右侧分屏预览文件
 wakin --current do pane.split --direction right --mod file-preview --props '{"path":"/abs/path/to/file.md"}'
+
+# 在当前 Space 新建独立大页面 Tab 预览文件
+wakin --current do tab.new --name "file.md" --mod file-preview --props '{"path":"/abs/path/to/file.md"}'
 ```
 
 ### 3.3 新建 Tab / 新建 Space 独立窗口 / 查看状态
