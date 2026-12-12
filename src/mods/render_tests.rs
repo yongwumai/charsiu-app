@@ -301,10 +301,19 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                     let target = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned));
                     let kind = match target.as_deref() {
                         Some("/tmp/some-dir") => "d",
-                        Some("/tmp/missing.md") => "m",
+                        Some("/tmp/missing.md") | Some("/fixture/large-project/xxx/a.java") => "m",
                         _ => "f",
                     };
                     Some(json!({"code":0,"stdout":kind,"stderr":""}))
+                }
+                // file-open 超大工作区截断后的全量按需路径检索模拟。
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open-search")) => {
+                    let glob = a.get(1).map(from_host).and_then(|v| v.get(4).and_then(Value::as_str).map(str::to_owned));
+                    let stdout = match glob.as_deref() {
+                        Some("**/*xxx*/**/*a.java*") => "deep/service/xxx/a.java\u{0}other/x1/x2/x3/a.java\u{0}",
+                        _ => "",
+                    };
+                    Some(json!({"code":0,"stdout":stdout,"stderr":""}))
                 }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
@@ -2504,6 +2513,97 @@ fn file_open_large_repo_filters_without_interrupt(cx: &mut TestAppContext) {
     assert!(!tree.contains("interrupted"), "unexpected QuickJS interrupt on 8000-file repo: {tree}");
     assert!(tree.contains("8000 files"), "expected 8000 indexed files footer: {tree}");
     assert!(tree.contains("mumi_multi_window.rs"), "expected fuzzy match result: {tree}");
+}
+
+#[gpui::test]
+fn file_open_supports_relative_dir_paths_and_truncated_repo_search(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. 不带 ./ 前缀的带目录相对路径（xxx/a.java 与带行号 xxx/a.java:42）可直接按工作区根目录打开。
+    let base_values = fixture(true, json!({ "overlay": "mod-file-open" }), updates("current", "current"));
+    for query in ["xxx/a.java", "xxx/a.java:42"] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let policy = Policy::new()
+            .with_storage_path(staged.0.join(format!("store-rel-{}.json", query.replace(['/', ':'], "_"))))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(module(base_values.clone(), calls.clone()))
+            .unwrap();
+        let root = staged.wrapper(
+            "mods/file-open",
+            &format!(
+                "cx.timer.after(20, cx => {{ this.filter = '{query}'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); }});"
+            ),
+        );
+        let window = cx.add_window(|_, _| Empty);
+        let _session = window
+            .update(cx, |_, window, cx| {
+                DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_millis(30));
+        cx.run_until_parked();
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+        let effects = calls.borrow().effects.clone();
+        assert!(
+            effects.iter().any(|(name, args)| {
+                name == "run"
+                    && args.first() == Some(&json!("tab.new"))
+                    && args.get(1).and_then(|v| v.get("mod")) == Some(&json!("file-preview"))
+                    && args.get(1).and_then(|v| v.get("props")).and_then(|p| p.get("path"))
+                        == Some(&json!("/fixture/project/xxx/a.java"))
+            }),
+            "expected {query} to open /fixture/project/xxx/a.java: {effects:?}"
+        );
+    }
+
+    // 2. 截断大仓库中搜索 xxx/a.java：触发全量检索并将精确路径后缀 deep/service/xxx/a.java 排在松散子序列前面。
+    let mut large_values = fixture(true, json!({ "overlay": "mod-file-open" }), updates("current", "current"));
+    large_values.insert(
+        "panes".into(),
+        json!([
+            {"pane": "p1", "terminal": "t1", "mod": null, "tab": "tb1", "title": "main", "name": null, "cwd": "/fixture/large-project", "focused": true, "zoomed": false, "movable": false}
+        ]),
+    );
+    let large_calls = Rc::new(RefCell::new(Calls::default()));
+    let large_policy = Policy::new()
+        .with_storage_path(staged.0.join("store-file-open-large-search.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(large_values, large_calls.clone()))
+        .unwrap();
+    let large_root = staged.wrapper(
+        "mods/file-open",
+        "cx.timer.after(30, cx => { this.filter = 'xxx/a.java'; this.scheduleLookup(cx); cx.notify(); }); cx.timer.after(260, cx => { const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
+    );
+    let large_window = cx.add_window(|_, _| Empty);
+    let _large_session = large_window
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), large_root, large_policy, window, cx)
+                .unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    for _ in 0..30 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    let _ = large_window.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(large_calls.borrow().unexpected.is_empty(), "{:?}", large_calls.borrow().unexpected);
+    let large_effects = large_calls.borrow().effects.clone();
+    assert!(
+        large_effects.iter().any(|(name, args)| {
+            name == "run"
+                && args.first() == Some(&json!("tab.new"))
+                && args.get(1).and_then(|v| v.get("mod")) == Some(&json!("file-preview"))
+                && args.get(1).and_then(|v| v.get("props")).and_then(|p| p.get("path"))
+                    == Some(&json!("/fixture/large-project/deep/service/xxx/a.java"))
+        }),
+        "expected truncated repo search to open deep/service/xxx/a.java first: {large_effects:?}"
+    );
 }
 
 #[gpui::test]

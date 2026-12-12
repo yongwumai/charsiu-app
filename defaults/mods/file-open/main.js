@@ -26,9 +26,13 @@ const SHARED_RECENT_FILES_KEY = "fileOpen.recent";
 const MAX_INDEXED_FILES = 8000;
 const INDEX_CHUNK_SIZE = 2000;
 const MAX_LIST_BYTES = 1048576;
+const MAX_SEARCH_BYTES = 131072;
+const MAX_SEARCH_FILES = 500;
 const MAX_SHOWN_MATCHES = 60;
 const MAX_TOP_BUFFER = MAX_SHOWN_MATCHES * 4;
 const MAX_RECENT_FILES = 20;
+const PROBE_DEBOUNCE_MS = 40;
+const SEARCH_DEBOUNCE_MS = 160;
 
 // 与 files / file-preview 共用同一 VM 内的运行时注册表，保证跨入口打开同一文件严格去重。
 const previewRegistry = (globalThis[Symbol.for("mumi.filePreview.v1")] ??= {
@@ -50,6 +54,16 @@ const UNIX_LIST_SCRIPT = [
 ].join("\n");
 
 const UNIX_STAT_SCRIPT = 'if [ -d "$1" ]; then printf d; elif [ -e "$1" ]; then printf f; else printf m; fi';
+
+// 超大工作区初始索引被截断时，按查询词的目录/文件名片段实时检索全量工作区路径（优先 rg --files，回退 find -ipath）。
+const UNIX_SEARCH_SCRIPT = [
+  'cd "$1" 2>/dev/null || exit 1',
+  'if command -v rg >/dev/null 2>&1; then',
+  "  rg --files --hidden --glob '!.git' --iglob \"$2\" -0 2>/dev/null | head -c 131072",
+  'else',
+  '  find . \\( -name .git -o -name node_modules -o -name target -o -name .venv -o -name dist -o -name build -o -name .next -o -name .DS_Store \\) -prune -o -type f -ipath "$3" -print0 2>/dev/null | head -c 131072',
+  'fi',
+].join("\n");
 
 function readSharedPanes() {
   if (typeof shared !== "function") {
@@ -162,8 +176,23 @@ function tilde(path) {
   return clean;
 }
 
-function looksLikePath(text) {
+function stripOuterQuotes(text) {
   const s = String(text ?? "").trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+// 兼容从终端/编译器/日志复制的带行号路径（如 xxx/a.java:42 或 xxx/a.java:42:10）。
+function stripLineColSuffix(text) {
+  const match = /^(.+[\\/][^\\/:]+):\d+(?::\d+)?$/.exec(text);
+  return match ? match[1] : text;
+}
+
+// 显式路径前缀（绝对路径、家目录、./、../、Windows 盘符）：始终优先提供直接打开入口。
+function looksLikeExplicitPath(text) {
+  const s = stripLineColSuffix(stripOuterQuotes(text));
   return (
     s === "~" ||
     s.startsWith("~/") ||
@@ -174,8 +203,24 @@ function looksLikePath(text) {
   );
 }
 
+// 不带 ./ 前缀但包含目录分隔符的相对路径（如 xxx/a.java、src/main/App.java）。
+function looksLikeRelativePath(text) {
+  const s = stripLineColSuffix(stripOuterQuotes(text));
+  if (!s || looksLikeExplicitPath(s)) {
+    return false;
+  }
+  if (!/[\\/]/.test(s)) {
+    return false;
+  }
+  // 末尾是目录分隔符说明用户仍在输入目录，不将其当成可直接打开的文件路径。
+  if (/[\\/]$/.test(s)) {
+    return false;
+  }
+  return true;
+}
+
 function resolveUserPath(raw, root, on) {
-  const trimmed = String(raw ?? "").trim();
+  const trimmed = stripLineColSuffix(stripOuterQuotes(raw));
   if (!trimmed) {
     return "";
   }
@@ -191,6 +236,50 @@ function resolveUserPath(raw, root, on) {
     return collapseDots(joinUnder(root, normalized));
   }
   return collapseDots(normalized);
+}
+
+function escapeGlobSegment(seg) {
+  return seg.replace(/[\\*?[\]{}]/g, "\\$&");
+}
+
+function normalizeQueryToken(rawToken) {
+  let token = stripLineColSuffix(stripOuterQuotes(rawToken)).replace(/\\/g, "/").toLowerCase();
+  while (token.startsWith("./")) {
+    token = token.slice(2);
+  }
+  return token;
+}
+
+// 为截断的大工作区构造 ripgrep / find 的路径匹配通配符：优先选用带目录分隔符的 token，否则取最长 token。
+function buildSearchPatterns(rawQuery) {
+  const tokens = stripOuterQuotes(rawQuery)
+    .split(/\s+/)
+    .map((t) => stripLineColSuffix(stripOuterQuotes(t)).replace(/\\/g, "/").replace(/^(?:\.\/)+/, ""))
+    .filter(Boolean);
+  if (!tokens.length) {
+    return null;
+  }
+  let chosen = tokens[0];
+  for (let i = 1; i < tokens.length; i++) {
+    const curHasSlash = chosen.indexOf("/") >= 0;
+    const nextHasSlash = tokens[i].indexOf("/") >= 0;
+    if ((nextHasSlash && !curHasSlash) || (nextHasSlash === curHasSlash && tokens[i].length > chosen.length)) {
+      chosen = tokens[i];
+    }
+  }
+  const segs = chosen
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 6);
+  if (!segs.length) {
+    return null;
+  }
+  const escaped = segs.map(escapeGlobSegment);
+  return {
+    rgGlob: `**/*${escaped.join("*/**/*")}*`,
+    findPattern: `*${escaped.join("*/*")}*`,
+  };
 }
 
 function relativeToRoot(absPath, root) {
@@ -309,35 +398,74 @@ function isBoundary(text, idx) {
 }
 
 // 借助 QuickJS 原生 C 实现的 indexOf 跳跃匹配子序列，避免逐字符 JS 循环触发单帧超时中断。
+// 分数按 token 长度归一化并设上限，防止长查询的松散子序列反超连续子串或完整路径匹配。
 function subsequenceScore(token, text) {
   const tLen = token.length;
   let pos = 0;
   let prevIdx = -2;
-  let score = 0;
-  let run = 0;
+  let hits = 0;
+  let boundaries = 0;
+  let contiguous = 0;
   for (let ti = 0; ti < tLen; ti++) {
     const idx = text.indexOf(token[ti], pos);
     if (idx < 0) {
       return -1;
     }
-    if (idx === prevIdx + 1) {
-      run += 1;
-    } else {
-      run = 0;
+    hits += 1;
+    if (isBoundary(text, idx)) {
+      boundaries += 1;
     }
-    score += 10 + (isBoundary(text, idx) ? 14 : 0) + run * 8;
+    if (idx === prevIdx + 1) {
+      contiguous += 1;
+    }
     prevIdx = idx;
     pos = idx + 1;
   }
-  return score - Math.min(text.length, 120) * 0.1;
+  const ratio = (boundaries * 40 + contiguous * 35) / Math.max(1, hits);
+  return Math.max(0, Math.min(80, 15 + ratio - Math.min(text.length, 160) * 0.08));
 }
 
-// 多词模糊评分：优先命中文件名（完全匹配 > 前缀 > 连续子串 > 子序列），其次完整相对路径。
+// 多词模糊评分：带目录查询优先完整相对路径/路径后缀/连续路径子串；纯文件名查询优先文件名匹配。
 function scoreFile(tokens, item) {
   let total = 0;
+  const lowerName = item.lowerName;
+  const lowerRel = item.lowerRel;
   for (let ti = 0; ti < tokens.length; ti++) {
     const token = tokens[ti];
-    const lowerName = item.lowerName;
+    if (token.indexOf("/") >= 0) {
+      if (lowerRel === token) {
+        total += 700;
+        continue;
+      }
+      if (
+        lowerRel.length > token.length &&
+        lowerRel.endsWith(token) &&
+        lowerRel[lowerRel.length - token.length - 1] === "/"
+      ) {
+        total += 600 - Math.min(item.depth, 20) * 2;
+        continue;
+      }
+      if (lowerRel.startsWith(token)) {
+        total += 480 - Math.min(lowerRel.length, 100) * 0.5;
+        continue;
+      }
+      const relPos = lowerRel.indexOf(token);
+      if (relPos >= 0) {
+        const boundaryBonus = isBoundary(lowerRel, relPos) ? 40 : 0;
+        const endBonus = relPos + token.length === lowerRel.length ? 50 : 0;
+        total += 380 - Math.min(relPos, 80) + boundaryBonus + endBonus;
+        continue;
+      }
+      if (token.length > 1) {
+        const relSub = subsequenceScore(token, lowerRel);
+        if (relSub >= 0) {
+          total += 40 + relSub;
+          continue;
+        }
+      }
+      return -1;
+    }
+
     if (lowerName === token) {
       total += 500;
       continue;
@@ -348,7 +476,7 @@ function scoreFile(tokens, item) {
     }
     const namePos = lowerName.indexOf(token);
     if (namePos >= 0) {
-      total += 260 - namePos * 2 + (isBoundary(lowerName, namePos) ? 35 : 0);
+      total += 260 - Math.min(namePos, 60) * 2 + (isBoundary(lowerName, namePos) ? 35 : 0);
       continue;
     }
     // 单字符查询若未命中 indexOf 则不可能命中子序列，直接跳过子序列计算。
@@ -359,10 +487,9 @@ function scoreFile(tokens, item) {
         continue;
       }
     }
-    const lowerRel = item.lowerRel;
     const relPos = lowerRel.indexOf(token);
     if (relPos >= 0) {
-      total += 120 - Math.min(relPos, 80) + (isBoundary(lowerRel, relPos) ? 20 : 0);
+      total += 120 - Math.min(relPos, 60) + (isBoundary(lowerRel, relPos) ? 20 : 0);
       continue;
     }
     if (token.length > 1) {
@@ -390,6 +517,13 @@ export default class FileOpen extends View {
     this.files = [];
     this.fileAbsSet = new Set();
     this.filesVersion = 0;
+    this.searchFiles = [];
+    this.searchVersion = 0;
+    this.searchSeq = 0;
+    this.searching = false;
+    this.probedPath = "";
+    this.probedKind = "";
+    this.probeSeq = 0;
     this.cachedRowsKey = null;
     this.cachedRows = null;
     this.loading = false;
@@ -409,6 +543,7 @@ export default class FileOpen extends View {
       this.at = 0;
       this.error = null;
       this.scroll.scroll_to_item(0);
+      this.scheduleLookup(cx);
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
@@ -469,9 +604,9 @@ export default class FileOpen extends View {
           if (res.code === 0 && res.stdout) {
             const raw = res.stdout;
             let parts = raw.split("\0");
-            // 若输出达到字节截断上限且尾部未以 NUL 结束，丢弃最后一条可能被截断的残缺路径。
+            // 若输出达到字节截断上限或尾部未以 NUL 结束（含多字节 UTF-8 路径被按字节截断），标记截断并丢弃残缺尾项。
             if (raw.length >= MAX_LIST_BYTES || !raw.endsWith("\0")) {
-              truncated = raw.length >= MAX_LIST_BYTES;
+              truncated = true;
               if (!raw.endsWith("\0")) {
                 parts.pop();
               }
@@ -524,6 +659,144 @@ export default class FileOpen extends View {
       } finally {
         if (!this.closed) {
           this.loading = false;
+          if (this.filter.trim()) {
+            this.scheduleLookup(cx);
+          }
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  canRunUnixShell() {
+    return !checking() && (Boolean(this.on) || window()?.platform !== "windows" || settings()?.wsl);
+  }
+
+  // 用户输入带目录相对路径或超大工作区被截断时，异步探测相对路径是否存在并按需触发全量检索。
+  scheduleLookup(cx) {
+    if (this.closed || !this.root) {
+      return;
+    }
+    const raw = this.filter.trim();
+    if (!raw) {
+      this.probeSeq += 1;
+      this.probedPath = "";
+      this.probedKind = "";
+      this.searchSeq += 1;
+      this.searching = false;
+      if (this.searchFiles.length > 0) {
+        this.searchFiles = [];
+        this.searchVersion += 1;
+      }
+      return;
+    }
+
+    if (!this.canRunUnixShell()) {
+      return;
+    }
+
+    if (looksLikeRelativePath(raw)) {
+      const resolved = resolveUserPath(raw, this.root, this.on);
+      if (resolved && !this.fileAbsSet.has(resolved) && resolved !== this.probedPath) {
+        const probeSeq = ++this.probeSeq;
+        cx.timer.after(PROBE_DEBOUNCE_MS, () => {
+          if (!this.closed && probeSeq === this.probeSeq) {
+            this.probeRelativePath(resolved, probeSeq, cx);
+          }
+        });
+      }
+    } else {
+      this.probeSeq += 1;
+      this.probedPath = "";
+      this.probedKind = "";
+    }
+
+    if (this.truncated && !looksLikeExplicitPath(raw) && raw.length >= 2) {
+      const patterns = buildSearchPatterns(raw);
+      if (patterns) {
+        const searchSeq = ++this.searchSeq;
+        cx.timer.after(SEARCH_DEBOUNCE_MS, () => {
+          if (!this.closed && searchSeq === this.searchSeq) {
+            this.searchWorkspace(patterns, searchSeq, cx);
+          }
+        });
+        return;
+      }
+    }
+    this.searchSeq += 1;
+    this.searching = false;
+  }
+
+  probeRelativePath(absPath, seq, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("sh", ["-c", UNIX_STAT_SCRIPT, "file-open-stat", absPath], {
+          on: this.on,
+          timeout: 2500,
+        });
+        if (this.closed || seq !== this.probeSeq) {
+          return;
+        }
+        this.probedPath = absPath;
+        this.probedKind = res.code === 0 ? res.stdout.trim() : "";
+        this.cachedRowsKey = null;
+        cx.notify();
+      } catch {
+        // 探测失败不阻断列表展示，用户仍可直接回车由 openManualPath 处理。
+      }
+    });
+  }
+
+  searchWorkspace(patterns, seq, cx) {
+    const root = this.root;
+    const on = this.on;
+    this.searching = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(
+          "sh",
+          ["-c", UNIX_SEARCH_SCRIPT, "file-open-search", root, patterns.rgGlob, patterns.findPattern],
+          { on, timeout: 6000 },
+        );
+        if (this.closed || seq !== this.searchSeq) {
+          return;
+        }
+        const rootPrefix = rootPrefixOf(root);
+        const items = [];
+        const seen = new Set();
+        if (res.code === 0 && res.stdout) {
+          const raw = res.stdout;
+          const parts = raw.split("\0");
+          if (raw.length >= MAX_SEARCH_BYTES || !raw.endsWith("\0")) {
+            if (!raw.endsWith("\0")) {
+              parts.pop();
+            }
+          }
+          for (let i = 0; i < parts.length; i++) {
+            const rel = parts[i];
+            if (!rel) {
+              continue;
+            }
+            const item = makeFileItem(rel, rootPrefix);
+            if (!item.rel || seen.has(item.rel)) {
+              continue;
+            }
+            seen.add(item.rel);
+            items.push(item);
+            if (items.length >= MAX_SEARCH_FILES) {
+              break;
+            }
+          }
+        }
+        this.searchFiles = items;
+        this.searchVersion += 1;
+        this.cachedRowsKey = null;
+      } catch {
+        // 实时检索失败时保留现有内存索引结果与直接路径打开能力。
+      } finally {
+        if (!this.closed && seq === this.searchSeq) {
+          this.searching = false;
           cx.notify();
         }
       }
@@ -764,7 +1037,7 @@ export default class FileOpen extends View {
     for (let i = 0; i < recentList.length; i++) {
       recentSig += `${recentList[i].path}\0`;
     }
-    const cacheKey = `${raw}\x01${this.filesVersion}\x01${this.truncated ? 1 : 0}\x01${openSig}\x01${recentSig}`;
+    const cacheKey = `${raw}\x01${this.filesVersion}\x01${this.searchVersion}\x01${this.truncated ? 1 : 0}\x01${this.probedPath}:${this.probedKind}\x01${openSig}\x01${recentSig}`;
     if (this.cachedRowsKey === cacheKey && this.cachedRows !== null) {
       return this.cachedRows;
     }
@@ -777,8 +1050,8 @@ export default class FileOpen extends View {
     const out = [];
     const seenPaths = new Set();
 
-    // 1. 直接输入路径时在顶部提供一步打开入口（如 ~/.zshrc、/tmp/a.md、./src/main.rs）。
-    if (raw && looksLikePath(raw)) {
+    // 1. 显式输入路径前缀时在顶部提供一步打开入口（如 ~/.zshrc、/tmp/a.md、./src/main.rs）。
+    if (raw && looksLikeExplicitPath(raw)) {
       const resolved = resolveUserPath(raw, this.root, this.on);
       if (resolved) {
         out.push({
@@ -867,14 +1140,20 @@ export default class FileOpen extends View {
       return out;
     }
 
-    // 4. 非空查询：直接遍历预计算好的工作区文件 + 少量跨目录已打开/最近文件，用有界 Top-K 剪枝避免全量排序超时。
-    const tokens = q.split(/\s+/).filter(Boolean);
+    // 4. 非空查询：直接遍历预计算好的工作区文件 + 全量检索补充结果 + 少量跨目录已打开/最近文件，用有界 Top-K 剪枝避免全量排序超时。
+    const tokens = stripOuterQuotes(raw)
+      .split(/\s+/)
+      .map(normalizeQueryToken)
+      .filter(Boolean);
     const compareMatch = (a, b) => b.score - a.score || compareStrings(a.lowerName, b.lowerName);
     const top = [];
     let minScore = -Infinity;
     let totalMatches = 0;
 
     const consider = (absPath, item, dirLabel) => {
+      if (!tokens.length) {
+        return;
+      }
       let s = scoreFile(tokens, item);
       if (s < 0) {
         return;
@@ -912,6 +1191,13 @@ export default class FileOpen extends View {
     }
 
     const extraSeen = new Set();
+    for (let i = 0; i < this.searchFiles.length; i++) {
+      const item = this.searchFiles[i];
+      if (!this.fileAbsSet.has(item.absPath) && !extraSeen.has(item.absPath)) {
+        extraSeen.add(item.absPath);
+        consider(item.absPath, item, item.dir);
+      }
+    }
     for (const abs of openMap.keys()) {
       if (!this.fileAbsSet.has(abs) && !extraSeen.has(abs)) {
         extraSeen.add(abs);
@@ -928,6 +1214,44 @@ export default class FileOpen extends View {
 
     top.sort(compareMatch);
     const shownCount = Math.min(top.length, MAX_SHOWN_MATCHES);
+
+    // 5. 带目录分隔符的相对路径（如 xxx/a.java）未出现在匹配结果中时，允许按当前工作区根目录直接打开。
+    let relativePathRow = null;
+    let relativePathOnTop = false;
+    if (this.root && looksLikeRelativePath(raw)) {
+      const resolved = resolveUserPath(raw, this.root, this.on);
+      if (resolved) {
+        let alreadyListed = false;
+        for (let i = 0; i < shownCount; i++) {
+          if (top[i].absPath === resolved) {
+            alreadyListed = true;
+            break;
+          }
+        }
+        if (!alreadyListed) {
+          const confirmedFile = this.probedPath === resolved && this.probedKind === "f";
+          const confirmedMissing = this.probedPath === resolved && this.probedKind === "m";
+          if (shownCount === 0 || confirmedFile) {
+            relativePathRow = {
+              kind: "path",
+              path: resolved,
+              isOpen: openMap.has(resolved),
+            };
+            relativePathOnTop = true;
+          } else if (!confirmedMissing) {
+            relativePathRow = {
+              kind: "path",
+              path: resolved,
+              isOpen: openMap.has(resolved),
+            };
+          }
+        }
+      }
+    }
+
+    if (relativePathRow && relativePathOnTop) {
+      out.push(relativePathRow);
+    }
     if (shownCount > 0) {
       out.push({ kind: "head", label: `Matches (${totalMatches})` });
       for (let i = 0; i < shownCount; i++) {
@@ -942,6 +1266,9 @@ export default class FileOpen extends View {
           accentBadge: m.accentBadge,
         });
       }
+    }
+    if (relativePathRow && !relativePathOnTop) {
+      out.push(relativePathRow);
     }
     this.cachedRowsKey = cacheKey;
     this.cachedRows = out;
@@ -1153,7 +1480,7 @@ export default class FileOpen extends View {
           .border_color(t.accent)
           .bg(t.background)
           .child(
-            this.loading
+            this.loading || this.searching
               ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.dim).spin(900)
               : svg("mods/workspace-chrome/search.svg").size(15).text_color(t.dim),
           )
@@ -1178,7 +1505,13 @@ export default class FileOpen extends View {
                 .p(12)
                 .text_size(12)
                 .text_color(t.dim)
-                .child(this.loading ? "Indexing workspace files…" : "No matching files"),
+                .child(
+                  this.loading
+                    ? "Indexing workspace files…"
+                    : this.searching
+                      ? "Searching workspace files…"
+                      : "No matching files",
+                ),
             ),
           ),
       )
@@ -1191,7 +1524,13 @@ export default class FileOpen extends View {
           .text_size(11)
           .text_color(t.dim)
           .child("↑↓ Navigate · Enter Open preview · Esc Close")
-          .child(this.truncated ? `Indexed first ${this.files.length} files` : `${this.files.length} files`),
+          .child(
+            this.searching
+              ? "Searching all files…"
+              : this.truncated
+                ? `Indexed first ${this.files.length} files`
+                : `${this.files.length} files`,
+          ),
       );
   }
 }
