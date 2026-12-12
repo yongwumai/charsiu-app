@@ -203,7 +203,7 @@ export default class WindowNew extends View {
         .includes(q);
     });
     if (matchedRecent.length) {
-      out.push({ kind: "head", label: `Recently closed (${matchedRecent.length})` });
+      out.push({ kind: "head", label: `Recently closed (${matchedRecent.length})`, action: "clear_recent" });
       for (const r of matchedRecent) {
         out.push({ kind: "recent", recent: r });
       }
@@ -237,10 +237,33 @@ export default class WindowNew extends View {
         .px(10)
         .pt(10)
         .pb(4)
+        .items_center()
+        .justify_between()
         .text_size(11)
         .font_semibold()
         .text_color(t.dim)
-        .child(r.label);
+        .child(r.label)
+        .when(r.action === "clear_recent", (el) =>
+          el.child(
+            div()
+              .id("wn-recent-clear")
+              .px(6)
+              .py(2)
+              .rounded(5)
+              .text_size(11)
+              .font_normal()
+              .text_color(t.dim)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.ansi1))
+              .tooltip("Clear all recently closed spaces")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                run("space.forget", { all: true });
+              })
+              .child("Clear all"),
+          ),
+        );
     }
 
     const base = (id) =>
@@ -298,6 +321,24 @@ export default class WindowNew extends View {
               .child(div().size(6).rounded_full().bg(t.ansi2))
               .child("Switch")
           : div().text_size(11).text_color(t.dim).child("Open window");
+      const closeBtn = h_flex()
+        .id(`wn-space-close-${s.id}`)
+        .size(22)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(5)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((el) => el.bg(selected ? t.background : t.selected).text_color(t.ansi1))
+        .tooltip("Close space (end terminals)")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          // 保留当前弹窗并叠出确认对话框；确认后若关的是其他 Space，列表会即时更新。
+          run("space.close", { id: s.id });
+        })
+        .child(svg("mods/workspace-chrome/x.svg").size(12));
       return base(`wn-space-${s.id}`)
         .tooltip(r.folder || s.name)
         .child(svg(s.machine ? "mods/workspace-chrome/server.svg" : "mods/files/folder.svg").size(15).flex_none().text_color(s.active || s.window_open ? t.foreground : t.muted))
@@ -318,7 +359,8 @@ export default class WindowNew extends View {
             ),
         )
         .when(Boolean(dot), (el) => el.child(dot))
-        .child(div().flex_none().child(badge));
+        .child(div().flex_none().child(badge))
+        .child(closeBtn);
     }
 
     if (r.kind === "recent") {
@@ -326,6 +368,23 @@ export default class WindowNew extends View {
       const tabs = rec.tabs || 1;
       const panesCount = rec.panes || 1;
       const meta = `${tabs}t · ${panesCount}p`;
+      const forgetBtn = h_flex()
+        .id(`wn-recent-forget-${rec.index}`)
+        .size(22)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(5)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((el) => el.bg(selected ? t.background : t.selected).text_color(t.ansi1))
+        .tooltip("Remove from recently closed")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("space.forget", { index: rec.index });
+        })
+        .child(svg("mods/workspace-chrome/x.svg").size(12));
       return base(`wn-recent-${rec.index}`)
         .tooltip(rec.folder || rec.display_name)
         .child(svg(rec.machine ? "mods/workspace-chrome/server.svg" : "mods/workspace-chrome/clock.svg").size(14).flex_none().text_color(t.dim))
@@ -338,7 +397,8 @@ export default class WindowNew extends View {
               el.child(div().truncate().text_size(11).text_color(t.dim).child(tilde(rec.folder))),
             ),
         )
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(`Reopen · ${meta}`));
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(`Reopen · ${meta}`))
+        .child(forgetBtn);
     }
 
     return base(`wn-machine-${r.machine}`)

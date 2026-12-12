@@ -702,6 +702,27 @@ impl Model {
         p.tabs.iter().flat_map(|c| addresses(&c.root)).collect()
     }
 
+    /// Removes one entry (1-based `index`) or clears all entries from `recent` history.
+    pub fn forget_recent(&mut self, index: Option<usize>, all: bool) -> Result<usize, String> {
+        if all && index.is_some() {
+            return Err("space.forget takes either index or all, not both".into());
+        }
+        if !all && index.is_none() {
+            return Err("space.forget needs index or all: true".into());
+        }
+        if all {
+            let count = self.recent.len();
+            self.recent.clear();
+            return Ok(count);
+        }
+        let pos = index.and_then(|i| i.checked_sub(1)).ok_or_else(|| "space.forget index must be a positive integer".to_owned())?;
+        if pos >= self.recent.len() {
+            return Err(format!("no recently closed space at index {}", pos + 1));
+        }
+        self.recent.remove(pos);
+        Ok(1)
+    }
+
     /// The focused pane of the selected space's selected tab.
     pub fn focused_pane(&self) -> Option<String> {
         self.active_tab()?.focused_pane()
@@ -1433,5 +1454,31 @@ mod tests {
         assert_eq!(m.active.as_deref(), Some("p1"));
         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
         assert_eq!(m.active_tab().map(|c| addresses(c.shown())).unwrap_or_default(), ["t1"]);
+    }
+
+    #[test]
+    fn forget_recent_validates_and_removes_entries() {
+        let mut m = model_with_one();
+        m.add_space("p2", "Beta", "/beta", Tab::new("c2", "b", "x2", "t2"));
+        m.add_space("p3", "Gamma", "/gamma", Tab::new("c3", "g", "x3", "t3"));
+        m.remove_space("p2");
+        m.remove_space("p3");
+        // 最近关闭顺序为 Gamma(1), Beta(2)。
+        assert_eq!(m.recent.len(), 2);
+        assert_eq!(m.recent[0].name, "Gamma");
+        assert_eq!(m.recent[1].name, "Beta");
+
+        assert!(m.forget_recent(None, false).is_err());
+        assert!(m.forget_recent(Some(1), true).is_err());
+        assert!(m.forget_recent(Some(0), false).is_err());
+        assert!(m.forget_recent(Some(3), false).is_err());
+
+        assert_eq!(m.forget_recent(Some(1), false).unwrap(), 1);
+        assert_eq!(m.recent.len(), 1);
+        assert_eq!(m.recent[0].name, "Beta");
+
+        assert_eq!(m.forget_recent(None, true).unwrap(), 1);
+        assert!(m.recent.is_empty());
+        assert_eq!(m.forget_recent(None, true).unwrap(), 0);
     }
 }

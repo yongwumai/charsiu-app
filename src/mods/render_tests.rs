@@ -641,6 +641,7 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         (json!({"part":"foot"}), "This computer"),
         (json!({"menu":"machines"}), "Manage machines"),
         (json!({"menu":"space","space":"s1"}), "Color"),
+        (json!({"menu":"recent"}), "Clear history"),
     ] {
         let mut values = fixture(true, props, updates("current", "current"));
         values.insert("checking".into(), json!(true));
@@ -682,6 +683,9 @@ fn sidebar_files_and_window_new_dialog_render_cleanly(cx: &mut TestAppContext) {
     assert!(wn_tree.contains("Choose folder…"), "{wn_tree}");
     assert!(wn_tree.contains("Current"), "{wn_tree}");
     assert!(wn_tree.contains("Switch"), "{wn_tree}");
+    assert!(wn_tree.contains("wn-space-close-s1"), "{wn_tree}");
+    assert!(wn_tree.contains("wn-recent-clear"), "{wn_tree}");
+    assert!(wn_tree.contains("wn-recent-forget-1"), "{wn_tree}");
 }
 
 /// A mod's localStorage write lands on the executor; one that lands after the

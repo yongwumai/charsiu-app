@@ -118,25 +118,39 @@ export class SidebarMenu {
     if (!list.length) {
       return [{ label: "No recently closed spaces", icon: "clock", disabled: true, action: () => close() }];
     }
-    return list.map((r) => {
-      const tabs = r.tabs || 1;
-      const count = `${tabs}t · ${r.panes || 1}p`;
-      const hint = r.machine ? `${r.machine} · ${count}` : count;
-      return {
-        label: r.display_name || r.name || r.folder || "Space",
-        icon: r.machine ? "server" : "clock",
-        hint,
-        tooltip: r.folder || undefined,
+    return [
+      ...list.map((r) => {
+        const tabs = r.tabs || 1;
+        const count = `${tabs}t · ${r.panes || 1}p`;
+        const hint = r.machine ? `${r.machine} · ${count}` : count;
+        return {
+          label: r.display_name || r.name || r.folder || "Space",
+          icon: r.machine ? "server" : "clock",
+          hint,
+          tooltip: r.folder || undefined,
+          action: () => {
+            close();
+            run("space.reopen", { index: r.index });
+          },
+          newWindow: () => {
+            close();
+            run("space.reopen", { index: r.index, window: true });
+          },
+          forget: () => {
+            run("space.forget", { index: r.index });
+          },
+        };
+      }),
+      {
+        label: "Clear history",
+        icon: "x",
+        separated: true,
         action: () => {
           close();
-          run("space.reopen", { index: r.index });
+          run("space.forget", { all: true });
         },
-        newWindow: () => {
-          close();
-          run("space.reopen", { index: r.index, window: true });
-        },
-      };
-    });
+      },
+    ];
   }
 
   spaceItems() {
@@ -172,6 +186,9 @@ export class SidebarMenu {
     const menu = this.options.menu === "space" ? this.spaceItems()
       : this.options.menu === "recent" ? this.recentItems()
       : this.machines();
+    if (this.at >= menu.length) {
+      this.at = Math.max(0, menu.length - 1);
+    }
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
@@ -219,6 +236,17 @@ export class SidebarMenu {
                 item.newWindow();
               })
               .child(icon("monitor", 12)),
+          ))
+          .when(Boolean(item.forget), el => el.child(
+            h_flex().id(`menu-item-forget-${i}`).size(22).flex_none().items_center().justify_center().rounded(5)
+              .text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.ansi1)).cursor_pointer()
+              .tooltip("Remove from history")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                item.forget();
+              })
+              .child(icon("x", 12)),
           ))
           .when(item.checked, el => el.child(icon("check", 14)))
           .when(color, el => el.child(icon(`chevron-${this.colors ? "down" : "right"}`, 11).text_color(t.dim)));

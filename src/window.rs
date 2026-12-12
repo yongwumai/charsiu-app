@@ -4095,6 +4095,31 @@ impl AppWindow {
                 let r = self.reopen_space(index, name, open_in_window, focus, window, cx);
                 self.answer(r);
             }
+            "space.forget" => {
+                let index = match a.get("index") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64().filter(|&n| n >= 1) {
+                        Some(n) => Some(n as usize),
+                        None => return self.fail("space.forget index must be a positive integer"),
+                    },
+                };
+                let all = match a.get("all") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return self.fail("space.forget all must be true or false"),
+                };
+                let removed = match self.model.forget_recent(index, all) {
+                    Ok(removed) => removed,
+                    Err(error) => return self.fail(error),
+                };
+                if self.model.recent != self.published_recent {
+                    // 立即同步给其他窗口，确保主窗口与其他窗口同步刷新并落盘 view.json / app-windows.json。
+                    let latest = self.model.recent.clone();
+                    self.published_recent = latest.clone();
+                    mods::broadcast_others(self.window_id, || Request::SyncRecent(latest.clone()));
+                }
+                self.answer(Ok(json!({ "removed": removed, "remaining": self.model.recent.len() })));
+            }
             "space.rename" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to rename") };
                 let Some(name) = Self::arg(a, "name") else { return self.fail("space.rename needs name (empty: automatic)") };
@@ -11518,5 +11543,109 @@ export default class P extends View {
             assert_eq!(this.model.recent.len(), 1);
             assert_eq!(this.model.recent[0].name, "Beta");
         });
+    }
+
+    #[test]
+    fn space_forget_removes_single_or_all_and_syncs_across_windows() {
+        in_own_process("space_forget_flow");
+    }
+
+    #[gpui::test]
+    fn space_forget_flow(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("space_forget_flow") {
+            return;
+        }
+        let probe = r#"
+import { View, div } from "gpui-kit";
+import { nextCommand, recentSpaces, setShared } from "herdr";
+export default class ForgetProbe extends View {
+  init(_props, cx) {
+    cx.spawn(async () => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === null) break;
+        setShared(`forget.${cmd}`, recentSpaces().map(r => r.display_name));
+      }
+    });
+  }
+  render() {
+    return div();
+  }
+}
+"#;
+        let layout = json!({
+            "id": "root",
+            "type": "row",
+            "children": [
+                { "id": "probe", "type": "block", "content": { "mod": "forget-probe" } },
+                { "id": "main", "type": "block", "content": { "tab": "active" } }
+            ]
+        });
+        let (view1, cx) = open_window(cx, "forget-probe", probe, layout);
+        let ask = |window_id: u64, cmd: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::mods::request_window(window_id, crate::mods::Request::Control { cmd, reply: tx });
+            cx.run_until_parked();
+            rx.try_recv().unwrap()
+        };
+        let win2_id = view1.update_in(cx, |this, window, cx| {
+            this.person.space_per_window = false;
+            this.model.add_space("s1", "Keep", "/keep", super::Tab::new("t1", "k", "p1", "term1"));
+            this.model.add_space("s2", "OldA", "/old-a", super::Tab::new("t2", "a", "p2", "term2"));
+            this.model.add_space("s3", "OldB", "/old-b", super::Tab::new("t3", "b", "p3", "term3"));
+            let doc = crate::mirror::Document::capture(&this.model, None);
+            let slot = this.documents.entry(String::new()).or_default();
+            slot.available = true;
+            slot.document = Some(doc);
+            this.sync(window, cx);
+            let win2 = this.run_as("window.new", json!({ "space": "s1" }), false, window, cx);
+            win2["window"].as_u64().unwrap()
+        });
+        cx.run_until_parked();
+
+        // 在窗口 1 先后关闭 OldA 与 OldB，最近关闭顺序为 [OldB, OldA]。
+        view1.update_in(cx, |this, window, cx| {
+            assert!(this.run_as("space.close", json!({ "id": "s2", "confirmed": true }), false, window, cx).get("error").is_none());
+            assert!(this.run_as("space.close", json!({ "id": "s3", "confirmed": true }), false, window, cx).get("error").is_none());
+            // 参数校验：空参、越界、同时传 index 与 all 均返回错误。
+            assert!(this.run_as("space.forget", json!({}), false, window, cx).get("error").is_some());
+            assert!(this.run_as("space.forget", json!({ "index": 0 }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("space.forget", json!({ "index": 9 }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("space.forget", json!({ "index": 1, "all": true }), false, window, cx).get("error").is_some());
+        });
+        cx.run_until_parked();
+
+        // 在非主窗口（窗口 2）删除第 1 条历史记录（OldB），验证同步回主窗口并落盘 view.json。
+        let remove_one = ask(win2_id, json!({ "do": "space.forget", "args": { "index": 1 } }), cx);
+        assert_eq!(remove_one["removed"], json!(1));
+        assert_eq!(remove_one["remaining"], json!(1));
+        cx.run_until_parked();
+
+        view1.update(cx, |this, _| {
+            assert_eq!(this.model.recent.len(), 1);
+            assert_eq!(this.model.recent[0].name, "OldA");
+        });
+        let saved_after_one: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crate::mods::app_dir().join("view.json")).unwrap()).unwrap();
+        assert_eq!(saved_after_one["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(saved_after_one["recent"][0]["name"], json!("OldA"));
+        assert!(crate::mods::send_command_for(win2_id, "forget-probe", "after_one"));
+        cx.run_until_parked();
+        assert_eq!(crate::mods::shared("forget.after_one"), Some(json!(["OldA"])));
+
+        // 在窗口 2 清空剩余历史，确认主窗口、窗口 2 与 view.json 均清空。
+        let clear_all = ask(win2_id, json!({ "do": "space.forget", "args": { "all": true } }), cx);
+        assert_eq!(clear_all["removed"], json!(1));
+        assert_eq!(clear_all["remaining"], json!(0));
+        cx.run_until_parked();
+
+        view1.update(cx, |this, _| {
+            assert!(this.model.recent.is_empty());
+        });
+        let saved_after_all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crate::mods::app_dir().join("view.json")).unwrap()).unwrap();
+        assert_eq!(saved_after_all["recent"], json!([]));
+        assert!(crate::mods::send_command_for(win2_id, "forget-probe", "after_all"));
+        cx.run_until_parked();
+        assert_eq!(crate::mods::shared("forget.after_all"), Some(json!([])));
     }
 }

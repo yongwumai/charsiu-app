@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, layout, run, shared } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, layout, run, shared, openOverlay } from "herdr";
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -310,8 +310,14 @@ export default class Files extends View {
           .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(this.file)))
         .when(!this.file, el => el
           .child(h_flex().id("files-space-switch").flex_1().min_w(0).h(26).px(6).gap(6).items_center().rounded(6)
-            .hover(s => s.bg(t.hover)).cursor_pointer().tooltip(this.root ? `${rootName} (${this.root}) — Switch or open window` : "Switch or open window")
+            .hover(s => s.bg(t.hover)).cursor_pointer()
+            .tooltip(this.root ? `${rootName} (${this.root}) — Click to switch window · Right-click for space menu` : "Click to switch window · Right-click for space menu")
             .on_click(() => run("window.new"))
+            .when(Boolean(activeSpace), el =>
+              el.on_mouse_down("right", () =>
+                openOverlay({ mod: "sheet-side", kind: "popup", width: 216, height: 260, props: { menu: "space", space: activeSpace.id } }),
+              ),
+            )
             .child(svg("mods/files/folder.svg").size(14).flex_none().text_color(t.muted))
             .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(rootName))
             .child(svg("mods/workspace-chrome/chevron-down.svg").size(12).flex_none().text_color(t.dim)))

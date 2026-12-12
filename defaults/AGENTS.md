@@ -780,7 +780,7 @@ The main ones:
   each space's `machine`, null here. Without folder, its terminals start in
   the focused terminal's folder when that terminal is on the same machine,
   else in that machine's home),
-  `space.close {id?, confirmed?}`, `space.reopen {index?, name?, window?, focus?}` (reopens a recently closed space with its tabs, splits, mod panes and last live folders; `index` is 1-based, default 1; `window: true` opens it in a new OS window; `recentSpaces()` lists them), `space.rename {id?, name}` ("": Herdr's name again),
+  `space.close {id?, confirmed?}`, `space.reopen {index?, name?, window?, focus?}` (reopens a recently closed space with its tabs, splits, mod panes and last live folders; `index` is 1-based, default 1; `window: true` opens it in a new OS window; `recentSpaces()` lists them), `space.forget {index?, all?}` (removes a recently closed space from history by 1-based `index`, or clears all with `all: true`), `space.rename {id?, name}` ("": Herdr's name again),
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
