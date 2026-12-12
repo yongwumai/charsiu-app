@@ -87,6 +87,7 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
             command("New Window", "window.new"),
             command("New Tab", "tab.new"),
             command("New Space", "space.new"),
+            command("Open File…", "mod.open:file-open"),
             command("Reopen Closed Space", "space.reopen"),
             MenuItem::separator(),
             command("Split Right", "pane.split:right"),
@@ -190,6 +191,8 @@ mod tests {
         };
         assert_eq!(key("New Window").as_deref(), Some("cmd-n"));
         assert_eq!(key("New Space").as_deref(), Some("cmd-shift-n"));
+        assert_eq!(key("Open File…").as_deref(), Some("cmd-o"));
+        assert_eq!(key("Find…").as_deref(), Some("cmd-f"));
         assert_eq!(key("New Tab").as_deref(), Some("cmd-t"));
         assert_eq!(key("Split Right").as_deref(), Some("cmd-d"));
         assert_eq!(key("Settings…").as_deref(), Some("cmd-,"));

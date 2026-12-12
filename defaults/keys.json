@@ -50,6 +50,8 @@
     "ctrl-alt-n": "space.new",
     "ctrl-shift-t": "tab.new",
     "ctrl-alt-t": "space.reopen",
+    "ctrl-alt-o": "mod.open:file-open",
+    "ctrl-shift-f": "terminal.search",
     "ctrl-shift-k": "mod.open:picker",
     "ctrl-shift-p": "app.palette",
     "ctrl-,": "app.settings",
@@ -68,9 +70,11 @@
     "ctrl-right": "send:\u001bf",
     "ctrl-shift-c": "terminal.copy",
     "ctrl-shift-v": "terminal.paste",
-    "ctrl-shift-f": "terminal.search",
     "ctrl-v": "terminal.paste_image",
     "ctrl-insert": "terminal.copy",
     "shift-insert": "terminal.paste"
+  },
+  "mod:file-preview": {
+    "ctrl-f": "terminal.search"
   }
 }

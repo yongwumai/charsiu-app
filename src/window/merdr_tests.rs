@@ -1270,3 +1270,118 @@ export default class ClosedSpaceProbe extends View {
         serde_json::from_str(&std::fs::read_to_string(dir.join("app-windows.json")).unwrap()).unwrap();
     assert!(disk_after_reopen.get("closed_recent_windows").is_none());
 }
+
+#[test]
+fn file_preview_cmd_f_and_file_open_overlay_work_end_to_end() {
+    in_own_process("file_preview_search_flow");
+}
+
+#[gpui::test]
+fn file_preview_search_flow(cx: &mut gpui::TestAppContext) {
+    use crate::layout::{Content, Node};
+    use serde_json::json;
+    if !running_alone("file_preview_search_flow") {
+        return;
+    }
+    // 模拟真实 file-preview：内含 readonly Editor（会拦截 cmd-f 为 gpui_base::input::Search）并监听 nextCommand("search")。
+    let preview_probe = r#"import { View, div } from "gpui-kit";
+import { Editor, EditorState } from "gpui-base";
+import { nextCommand, setShared } from "herdr";
+
+export default class PreviewSearchProbe extends View {
+  init(_props, cx) {
+    this.count = 0;
+    this.editor = EditorState.new({ readonly: true, value: "alpha\nbeta\ngamma" });
+    cx.spawn(async () => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === null) break;
+        if (cmd === "search") {
+          this.count += 1;
+          setShared("fp.search_count", this.count);
+        } else if (cmd === "focus_editor") {
+          this.editor.focus();
+          setShared("fp.editor_focused", true);
+        }
+      }
+    });
+  }
+  close() {
+    this.editor?.release();
+  }
+  render() {
+    return div().size_full().child(Editor.new(this.editor).size_full());
+  }
+}
+"#;
+    let layout = json!({
+        "id": "root",
+        "type": "row",
+        "children": [
+            { "id": "main", "type": "block", "content": { "tab": "active" } }
+        ]
+    });
+    let (view, cx) = open_window(cx, "file-preview", preview_probe, layout);
+
+    // 在测试目录放入最小 file-open mod 以验证 mod.open:file-open 开关与模态隔离。
+    let fo_dir = crate::mods::app_dir().join("mods/file-open");
+    std::fs::create_dir_all(&fo_dir).unwrap();
+    std::fs::write(
+        fo_dir.join("mod.json"),
+        r#"{ "place": "none", "title": "Open File", "overlay": { "kind": "dialog", "width": 580, "height": 520 } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fo_dir.join("main.js"),
+        r#"import { View, div } from "gpui-kit"; export default class FO extends View { render() { return div(); } }"#,
+    )
+    .unwrap();
+
+    // 安装默认快捷键（含 global cmd-f -> terminal.search 与 cmd-o -> mod.open:file-open）。
+    cx.update(|_, cx| {
+        let bindings = crate::keys::parse(crate::keys::DEFAULTS, cx).unwrap();
+        crate::keys::install(bindings, cx);
+    });
+
+    let win_id = view.update_in(cx, |this, window, cx| {
+        this.sync_folders(window, cx);
+        let tab = super::Tab::with_pane(
+            "t_fp",
+            "README.md",
+            Node::block("p_fp", Content::Mod { name: "file-preview".into(), props: json!({}) }),
+        );
+        this.model.add_space("s1", "Alpha", "/alpha", tab);
+        this.model.active = Some("s1".into());
+        this.sync(window, cx);
+        this.focus.focus(window, cx);
+        this.window_id
+    });
+    cx.run_until_parked();
+
+    // 1. 焦点仍在窗口根部（尚未点击编辑器内部）时，按 Cmd+F（非 macOS 为 Ctrl+Shift+F）应唤起 file-preview 搜索。
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-shift-f" });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::shared("fp.search_count"), Some(json!(1)));
+
+    // 2. 焦点切入 readonly Editor 内部后，按 Cmd+F（非 macOS 为 Ctrl+F）触发 gpui_base::input::Search，
+    //    经 AppWindow 承接转发后同样应唤起 file-preview 搜索。
+    assert!(crate::mods::send_command_for(win_id, "file-preview", "focus_editor"));
+    cx.run_until_parked();
+    assert_eq!(crate::mods::shared("fp.editor_focused"), Some(json!(true)));
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::shared("fp.search_count"), Some(json!(2)));
+
+    // 3. 按 Cmd+O（非 macOS 为 Ctrl+Alt+O）打开 file-open 对话框；弹窗打开期间 Cmd+F 不应穿透触发背后搜索；再次按键关闭。
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-o" } else { "ctrl-alt-o" });
+    cx.run_until_parked();
+    view.update(cx, |this, _| {
+        assert!(this.overlays.iter().any(|o| o.id == "mod-file-open"));
+        assert!(!this.open_focused_file_preview_search(), "modal overlay must block background file-preview search");
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-o" } else { "ctrl-alt-o" });
+    cx.run_until_parked();
+    view.update(cx, |this, _| {
+        assert!(!this.overlays.iter().any(|o| o.id == "mod-file-open"));
+    });
+}

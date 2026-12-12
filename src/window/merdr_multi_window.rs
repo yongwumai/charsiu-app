@@ -754,6 +754,30 @@ impl AppWindow {
         })
     }
 
+    /// 当当前聚焦 Pane 为 `file-preview` 且无模态弹窗遮挡时，定向发送 `search` 命令唤起其页内搜索栏。
+    /// 用于承接 `Editor`/`Input` 冒泡上来的 `gpui_base::input::Search` 动作以及 `Cmd+F` / 菜单 `Edit -> Find…`。
+    pub(super) fn open_focused_file_preview_search(&self) -> bool {
+        if self.overlays.iter().any(|o| o.kind.modal_keys()) {
+            return false;
+        }
+        let target = self
+            .focused_block
+            .clone()
+            .or_else(|| self.focused_pane.clone())
+            .or_else(|| self.model.focused_pane());
+        let Some(pane_id) = target else {
+            return false;
+        };
+        let Some(copy) = self.copies.get(&pane_id) else {
+            return false;
+        };
+        if copy.inst.name != "file-preview" || copy.id == 0 {
+            return false;
+        }
+        mods::send_command_to_for(self.window_id, copy.id, "search");
+        true
+    }
+
     /// 供控制通道使用：按 `caller_terminal`（来自调用者终端的 `HC_TERMINAL_ID`）解析其归属窗口与 Pane。
     /// 若归属窗口为进程内另一扇存活窗口，直接转发请求并返回 `None`；
     /// 若就在当前窗口执行，则为省略目标参数的 `pane.*` / `tab.new` 命令补全调用者所在 `pane` / `space`。

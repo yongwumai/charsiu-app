@@ -316,6 +316,8 @@ export default class FilePreview extends View {
               this.handle.focus();
             }
             cx.notify();
+          } else if (cmd === "search") {
+            this.openSearch(cx);
           }
         }
       });
@@ -605,6 +607,12 @@ export default class FilePreview extends View {
       this.searchInput.set_selected_range({ start: 0, end: this.searchQuery.length });
       this.recomputeMatches(true);
     }
+    // 搜索栏首次挂载当帧 Input 元素尚未入树，下一拍补聚焦确保光标稳定落入搜索框。
+    cx.timer.after(20, () => {
+      if (!this.closed && this.searchOpen) {
+        this.searchInput?.focus();
+      }
+    });
     cx.notify();
   }
 

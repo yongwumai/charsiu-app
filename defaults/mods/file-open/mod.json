@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Open File",
+  "overlay": { "kind": "dialog", "width": 580, "height": 520 },
+  "palette": [
+    {
+      "title": "Open file…",
+      "command": "mod.open",
+      "args": { "name": "file-open" },
+      "words": "preview read browse quick open"
+    }
+  ]
+}

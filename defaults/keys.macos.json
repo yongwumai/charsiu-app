@@ -18,6 +18,8 @@
     "cmd-shift-l": "layout.switch",
     "cmd-n": "window.new",
     "cmd-shift-n": "space.new",
+    "cmd-o": "mod.open:file-open",
+    "cmd-f": "terminal.search",
     "cmd-p": "mod.open:picker",
     "cmd-shift-p": "app.palette",
     "cmd-,": "app.settings",
@@ -62,7 +64,6 @@
     "ctrl-9": "space.select:9"
   },
   "terminal": {
-    "cmd-f": "terminal.search",
     "cmd-a": "terminal.select_all",
     "cmd-c": "terminal.copy",
     "cmd-v": "terminal.paste",

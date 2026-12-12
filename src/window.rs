@@ -4183,9 +4183,14 @@ impl AppWindow {
                 return;
             }
             "terminal.search" => {
-                let Some(t) = self.focused_terminal(window, cx) else { return self.fail("no focused terminal to search") };
-                t.view.update(cx, |view, cx| view.open_search(window, cx));
-                return;
+                if let Some(t) = self.focused_terminal(window, cx) {
+                    t.view.update(cx, |view, cx| view.open_search(window, cx));
+                    return;
+                }
+                if self.open_focused_file_preview_search() {
+                    return;
+                }
+                return self.fail("no focused terminal to search");
             }
             "terminal.copy" | "terminal.paste" | "terminal.paste_image" => {
                 if let Some(t) = self.focused_terminal(window, cx) {
@@ -6714,6 +6719,13 @@ impl Render for AppWindow {
             .bg(background)
             .text_color(c("foreground"))
             .font_family(settings::get().ui_font_family.clone())
+            .capture_action(cx.listener(|this, _: &gpui_base::input::Search, _, cx| {
+                // 只读预览内的 Editor 默认开启 searchable 会消费 Search 动作，
+                // 在捕获阶段定向转发给当前激活的 file-preview 打开页内搜索栏并阻止重复处理。
+                if this.open_focused_file_preview_search() {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, a: &ShellAction, w, cx| {
                 #[cfg(any(target_os = "macos", test))]
                 if matches!(a.id(), "terminal.copy" | "terminal.paste")

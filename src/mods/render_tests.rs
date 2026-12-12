@@ -263,6 +263,20 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
+                // file-open 快速打开弹窗通过 sh 返回 NUL 分隔的相对文件路径列表。
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open")) => {
+                    Some(json!({"code":0,"stdout":"README.md\u{0}src/main.rs\u{0}src/window/merdr_multi_window.rs\u{0}","stderr":""}))
+                }
+                // file-open 校验手动输入路径是文件还是目录。
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open-stat")) => {
+                    let target = a.get(1).map(from_host).and_then(|v| v.get(3).and_then(Value::as_str).map(str::to_owned));
+                    let kind = match target.as_deref() {
+                        Some("/tmp/some-dir") => "d",
+                        Some("/tmp/missing.md") => "m",
+                        _ => "f",
+                    };
+                    Some(json!({"code":0,"stdout":kind,"stderr":""}))
+                }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
                 }
@@ -2210,4 +2224,206 @@ fn file_preview_renders_code_markdown_search_and_headers(cx: &mut TestAppContext
         assert!(case_calls.borrow().unexpected.is_empty(), "{:?}", case_calls.borrow().unexpected);
         assert!(tree.contains(expected), "expected {expected}: {tree}");
     }
+}
+
+#[gpui::test]
+fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. 初始渲染：展示标题、Browse 按钮、Choose file 行、当前 Space 已打开的预览文件与工作区文件列表。
+    let mut base_values = fixture(true, json!({ "overlay": "mod-file-open" }), updates("current", "current"));
+    base_values.insert(
+        "panes".into(),
+        json!([
+            {"pane": "p1", "terminal": "t1", "mod": null, "tab": "tb1", "title": "main", "name": null, "cwd": "/fixture/project", "focused": false, "zoomed": false, "movable": false},
+            {"pane": "p_fp", "terminal": null, "mod": "file-preview", "tab": "tab_fp", "title": "file-preview", "name": null, "focused": true, "zoomed": false, "movable": false}
+        ]),
+    );
+    if let Some(arr) = base_values.get_mut("spaces").and_then(Value::as_array_mut)
+        && let Some(first) = arr.first_mut().and_then(Value::as_object_mut)
+    {
+        first.insert(
+            "tabs".into(),
+            json!([
+                {"id": "tb1", "index": 1, "name": "1", "named": false, "active": false, "status": "idle", "panes": 1, "zoomed": false, "settled": false},
+                {"id": "tab_fp", "index": 2, "name": "README.md", "named": true, "active": true, "status": null, "panes": 1, "zoomed": false, "settled": false}
+            ]),
+        );
+    }
+
+    let calls1 = Rc::new(RefCell::new(Calls::default()));
+    calls1.borrow_mut().shared.insert(
+        "filePreview.panes".into(),
+        json!({
+            "p_fp": {
+                "tab": "tab_fp",
+                "space": "s1",
+                "path": "/fixture/project/README.md",
+                "rel": "README.md",
+                "root": "/fixture/project",
+                "on": null
+            }
+        }),
+    );
+    let policy1 = Policy::new()
+        .with_storage_path(staged.0.join("store-file-open-1.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(base_values.clone(), calls1.clone()))
+        .unwrap();
+    let window1 = cx.add_window(|_, _| Empty);
+    let mut session1 = window1
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(
+                ShellRuntime::new_isolated().unwrap(),
+                staged.0.join("mods/file-open"),
+                policy1,
+                window,
+                cx,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tree1 = window1
+        .update(cx, |_, window, cx| {
+            let tree = session1.describe(window, cx).unwrap();
+            window.remove_window();
+            tree
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(calls1.borrow().unexpected.is_empty(), "{:?}", calls1.borrow().unexpected);
+    for needle in [
+        "Open File",
+        "Browse…",
+        "Choose file…",
+        "Open in space (1)",
+        "Workspace files (3)",
+        "README.md",
+        "merdr_multi_window.rs",
+    ] {
+        assert!(tree1.contains(needle), "missing {needle}: {tree1}");
+    }
+
+    // 2. 模糊筛选 "mmw" 并激活首项：新建 file-preview 只读 Tab 并关闭弹窗。
+    let calls2 = Rc::new(RefCell::new(Calls::default()));
+    let policy2 = Policy::new()
+        .with_storage_path(staged.0.join("store-file-open-2.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(base_values.clone(), calls2.clone()))
+        .unwrap();
+    let root2 = staged.wrapper(
+        "mods/file-open",
+        "cx.timer.after(20, cx => { this.filter = 'mmw'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
+    );
+    let window2 = cx.add_window(|_, _| Empty);
+    let _session2 = window2
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root2, policy2, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(30));
+    cx.run_until_parked();
+    let _ = window2.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(calls2.borrow().unexpected.is_empty(), "{:?}", calls2.borrow().unexpected);
+    let effects2 = calls2.borrow().effects.clone();
+    assert!(
+        effects2.iter().any(|(name, args)| {
+            name == "run"
+                && args.first() == Some(&json!("tab.new"))
+                && args.get(1).and_then(|v| v.get("mod")) == Some(&json!("file-preview"))
+                && args.get(1).and_then(|v| v.get("props")).and_then(|p| p.get("path"))
+                    == Some(&json!("/fixture/project/src/window/merdr_multi_window.rs"))
+        }),
+        "expected tab.new for merdr_multi_window.rs: {effects2:?}"
+    );
+    assert!(effects2.iter().any(|(name, _)| name == "closeOverlay"), "expected closeOverlay: {effects2:?}");
+
+    // 3. 激活已打开的 README.md：复用已有 Tab（tab.select + pane.focus），不重复新建 Tab。
+    let calls3 = Rc::new(RefCell::new(Calls::default()));
+    calls3.borrow_mut().shared.insert(
+        "filePreview.panes".into(),
+        json!({
+            "p_fp": {
+                "tab": "tab_fp",
+                "space": "s1",
+                "path": "/fixture/project/README.md",
+                "rel": "README.md",
+                "root": "/fixture/project",
+                "on": null
+            }
+        }),
+    );
+    let policy3 = Policy::new()
+        .with_storage_path(staged.0.join("store-file-open-3.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(base_values.clone(), calls3.clone()))
+        .unwrap();
+    let root3 = staged.wrapper(
+        "mods/file-open",
+        "cx.timer.after(20, cx => { this.filter = 'readme'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
+    );
+    let window3 = cx.add_window(|_, _| Empty);
+    let _session3 = window3
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root3, policy3, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(30));
+    cx.run_until_parked();
+    let _ = window3.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(calls3.borrow().unexpected.is_empty(), "{:?}", calls3.borrow().unexpected);
+    let effects3 = calls3.borrow().effects.clone();
+    assert!(
+        effects3.iter().any(|(name, args)| name == "run" && args.first() == Some(&json!("tab.select")) && args.get(1) == Some(&json!({"id": "tab_fp"}))),
+        "expected tab.select on existing preview: {effects3:?}"
+    );
+    assert!(
+        effects3.iter().any(|(name, args)| name == "run" && args.first() == Some(&json!("pane.focus")) && args.get(1) == Some(&json!({"pane": "p_fp"}))),
+        "expected pane.focus on existing preview: {effects3:?}"
+    );
+    assert!(
+        !effects3.iter().any(|(name, args)| name == "run" && args.first() == Some(&json!("tab.new"))),
+        "must not open duplicate tab: {effects3:?}"
+    );
+
+    // 4. 直接输入目录路径并回车：弹窗内提示错误，不打开空预览页。
+    let calls4 = Rc::new(RefCell::new(Calls::default()));
+    let policy4 = Policy::new()
+        .with_storage_path(staged.0.join("store-file-open-4.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(base_values, calls4.clone()))
+        .unwrap();
+    let root4 = staged.wrapper(
+        "mods/file-open",
+        "cx.timer.after(20, cx => { this.filter = '/tmp/some-dir'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
+    );
+    let window4 = cx.add_window(|_, _| Empty);
+    let mut session4 = window4
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root4, policy4, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(30));
+    cx.run_until_parked();
+    let tree4 = window4
+        .update(cx, |_, window, cx| {
+            let tree = session4.describe(window, cx).unwrap();
+            window.remove_window();
+            tree
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(calls4.borrow().unexpected.is_empty(), "{:?}", calls4.borrow().unexpected);
+    assert!(tree4.contains("That path is a folder, not a file"), "expected folder error: {tree4}");
+    assert!(
+        !calls4.borrow().effects.iter().any(|(name, args)| name == "run" && args.first() == Some(&json!("tab.new"))),
+        "must not open folder as file preview"
+    );
 }
