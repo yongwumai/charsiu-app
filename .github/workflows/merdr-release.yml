@@ -1,0 +1,158 @@
+# Merdr macOS 发布工作流：推送 merdr-v* 标签或手动触发时，构建、签名、公证 Merdr.dmg 并发布到 GitHub Releases。
+# 与上游 .github/workflows/release.yml 隔离，避免后续同步 upstream/master 时产生合并冲突。
+#
+# 需在仓库 Settings -> Secrets and variables -> Actions 中配置 5 个 Secret：
+#   APPLE_CERTIFICATE_P12      - Developer ID Application .p12 的 base64 字符串（单行无换行）
+#   APPLE_CERTIFICATE_PASSWORD - 导出 .p12 时设置的密码
+#   APPLE_API_KEY              - App Store Connect API .p8 私钥全文
+#   APPLE_API_KEY_ID           - App Store Connect API Key ID
+#   APPLE_API_ISSUER           - App Store Connect API Issuer ID
+name: Merdr macOS Release
+
+on:
+  push:
+    tags:
+      - "merdr-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag（留空则按 Cargo.toml 生成 merdr-v<version>）"
+        required: false
+        type: string
+      draft:
+        description: "创建为 Draft Release（先检查再公开）"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merdr-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+
+jobs:
+  release-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Check signing and notarization secrets
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=()
+          for var in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("$var")
+            fi
+          done
+          if [[ -n "${missing[@]+1}" ]]; then
+            echo "Missing required GitHub Actions secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="merdr-v${cargo_ver}"
+          fi
+          ver="${tag#merdr-v}"
+          ver="${ver#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Cargo and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a29aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: merdr-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            merdr-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-
+            merdr-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+
+      - name: Install DMG tools
+        run: brew install create-dmg jq
+
+      - name: Build Merdr release binary
+        run: cargo build --release --locked --bin herdr-app
+
+      - name: Package, sign, and notarize Merdr.dmg
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          chmod +x scripts/release-macos-merdr-dmg
+          out="dist/Merdr-${{ steps.meta.outputs.version }}-macos-arm64.dmg"
+          scripts/release-macos-merdr-dmg \
+            --prebuilt target/release/herdr-app \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out "$out"
+          (cd dist && shasum -a 256 "$(basename "$out")" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: merdr-macos-arm64-dmg
+          path: |
+            dist/Merdr-*.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          dmg="dist/Merdr-${{ steps.meta.outputs.version }}-macos-arm64.dmg"
+          draft_flag=()
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.draft }}" == "true" ]]; then
+            draft_flag=(--draft)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$dmg" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" "$dmg" dist/SHA256SUMS.txt \
+              --title "Merdr ${{ steps.meta.outputs.version }}" \
+              --generate-notes \
+              ${draft_flag[@]+"${draft_flag[@]}"}
+          fi
