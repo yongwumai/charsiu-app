@@ -272,6 +272,16 @@ impl Recent {
             self.folder == other.folder
         }
     }
+
+    /// 生成与 `same_target` 一致的稳定索引键，用于在 `app-windows.json` 中关联最近关闭 Space 的窗口位置与布局。
+    pub fn window_state_key(&self) -> String {
+        let machine = self.machine.as_deref().unwrap_or("");
+        if !self.name.is_empty() {
+            format!("{machine}\0name\0{}", self.name)
+        } else {
+            format!("{machine}\0folder\0{}", self.folder)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

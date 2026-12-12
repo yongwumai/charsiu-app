@@ -177,18 +177,39 @@ impl AppWindow {
             .or_else(|| self.model.active.clone())
     }
 
-    /// 进程内仍有其他窗口存活时，仅关闭当前这扇系统窗口并清理其槽位与路由登记。
-    pub(crate) fn close_single_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 进程内仍有其他窗口存活时，仅关闭当前这扇系统窗口；当 `archive_space` 为 true 时，
+    /// 将该 Space 关闭前的窗口位置、布局与视图状态归档到 `closed_spaces`，供人工重新打开时恢复。
+    fn close_single_window_inner(&mut self, archive_space: bool, window: &mut Window, cx: &mut Context<Self>) {
         // 先取消本窗口挂起的几何位置防抖任务，避免关窗后将旧快照覆写回 app-windows.json。
         self.place_write = None;
+        let archived_snapshot = if archive_space {
+            Some((self.claimed_space(), self.capture_saved_window(window, cx)))
+        } else {
+            None
+        };
         self.drain_documents(false, window, cx);
         self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
         mods::unregister_window(self.window_id);
-        crate::place::remove_window(&self.slot_id);
+        if let Some((space_id, snapshot)) = archived_snapshot {
+            crate::place::archive_closed_window(&self.slot_id, space_id.as_deref(), snapshot);
+        } else {
+            crate::place::remove_window(&self.slot_id);
+        }
         mods::broadcast(|| Request::RefreshOpenSpaces);
     }
 
-    /// 打开一个专门展示 `space_id` 的独立窗口，并按 `step` 级联偏移位置。
+    /// 进程内仍有其他窗口存活时，仅关闭当前这扇系统窗口并归档其 Space 状态供人工恢复。
+    pub(crate) fn close_single_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_single_window_inner(true, window, cx);
+    }
+
+    /// 仅关闭当前窗口且不归档（用于 Space 本身已关闭/移除，或启动去重关闭失效槽位）。
+    pub(super) fn close_single_window_without_archiving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_single_window_inner(false, window, cx);
+    }
+
+    /// 打开一个专门展示 `space_id` 的独立窗口，优先还原该 Space 上次关窗时归档的位置、布局与视图状态。
+    /// 返回 `(window_id, slot_id, layout_name)`。
     pub(super) fn open_space_window(
         &self,
         space_id: &str,
@@ -196,28 +217,62 @@ impl AppWindow {
         step: usize,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Result<(u64, String), String> {
+    ) -> Result<(u64, String, String), String> {
+        self.open_space_window_with_saved(space_id, layout, None, step, window, cx)
+    }
+
+    /// 打开一个专门展示 `space_id` 的独立窗口；若存在 `closed_spaces` 归档或 `fallback_saved`（如 `space.reopen` 传入），
+    /// 自动还原其窗口位置/尺寸/最大化状态、布局以及激活 Tab/聚焦 Pane/缩放状态，否则按 `step` 级联偏移。
+    pub(super) fn open_space_window_with_saved(
+        &self,
+        space_id: &str,
+        layout: Option<String>,
+        fallback_saved: Option<crate::place::SavedWindow>,
+        step: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(u64, String, String), String> {
+        let archived = crate::place::take_closed_space(space_id).or(fallback_saved);
         let mut seed_model = self.model.clone();
         seed_model.active = Some(space_id.to_owned());
-        let view = crate::mirror::View::capture(&self.model).with_active(space_id.to_owned());
-        let layout = layout.unwrap_or_else(|| self.layout_name.clone());
+        let mut view = crate::mirror::View::capture(&self.model).with_active(space_id.to_owned());
+        if let Some(saved_view) = archived.as_ref().and_then(|w| w.view.as_ref()) {
+            let tab_ids: Vec<String> = self
+                .model
+                .space(space_id)
+                .map(|s| s.tabs.iter().map(|t| t.id.clone()).collect())
+                .unwrap_or_default();
+            view.merge_space(saved_view, space_id, &tab_ids);
+            saved_view.apply_space(&mut seed_model, space_id);
+        }
+        let layout = layout
+            .or_else(|| {
+                archived
+                    .as_ref()
+                    .and_then(|w| w.layout.clone())
+                    .filter(|name| mods::valid_name(name) && layout_path(name).exists())
+            })
+            .unwrap_or_else(|| self.layout_name.clone());
         let slot_id = crate::place::next_slot_id();
-        let bounds = crate::place::cascade_step(window, step, cx);
+        let bounds = match archived.as_ref().and_then(|w| w.place.as_ref()) {
+            Some(saved_place) => crate::place::bounds_for(Some(saved_place), cx),
+            None => crate::place::cascade_step(window, step, cx),
+        };
         let launch = crate::WindowLaunch {
             slot_id: slot_id.clone(),
             initial_view: Some(view),
-            initial_layout: Some(layout),
+            initial_layout: Some(layout.clone()),
             seed_model: Some(seed_model),
             pinned_initial_space: Some(space_id.to_owned()),
             bounds,
             is_initial: false,
         };
-        crate::open_additional_window(self.core.clone(), launch, cx).map(|wid| (wid, slot_id))
+        crate::open_additional_window(self.core.clone(), launch, cx).map(|wid| (wid, slot_id, layout))
     }
 
-    /// 在 `space_per_window` 模式下，启动首次拉到文档（或采纳孤儿终端）后，
-    /// 为尚未被任何已打开窗口展示的 Space 自动打开独立窗口；每个 Space 仅在启动时自动弹一次，
-    /// 避免用户手动关闭其中一扇窗口后又被重新弹开。
+    /// 在 `space_per_window` 模式下，首次无会话文件启动（如从单窗 Herdr 首次迁移）拉到文档后，
+    /// 为尚未被打开的 Space 自动打开独立窗口；若本次是从已有 `app-windows.json` 重启恢复，
+    /// 则只保留退出前已打开的窗口，不再自动弹出此前被手动关闭过的 Space。
     pub(super) fn ensure_space_windows(&mut self, window: &Window, cx: &mut Context<Self>) {
         const MAX_AUTO_SPACE_WINDOWS: usize = 12;
         if !self.is_initial || !self.person.space_per_window || self.draining {
@@ -226,6 +281,11 @@ impl AppWindow {
         if let Some(active) = self.model.active.clone() {
             mods::set_window_space(self.window_id, Some(active.clone()));
             self.auto_opened_spaces.insert(active);
+        }
+        // 已有持久化多窗会话时，尊重用户退出前的开窗状态，不把已关窗的 Space 在重启时重新弹出。
+        if crate::place::has_saved_session() {
+            self.auto_opened_spaces.extend(self.model.spaces.iter().map(|s| s.id.clone()));
+            return;
         }
         let open = mods::open_spaces();
         // 把启动时本就已打开（含恢复占位中）的 Space 一并记为已处理，
@@ -236,7 +296,7 @@ impl AppWindow {
             .spaces
             .iter()
             .map(|s| s.id.clone())
-            .filter(|id| !open.contains(id) && !self.auto_opened_spaces.contains(id))
+            .filter(|id| !open.contains(id) && !self.auto_opened_spaces.contains(id) && !crate::place::is_space_closed(id))
             .collect();
         if uncovered.is_empty() {
             return;
@@ -280,12 +340,18 @@ impl AppWindow {
         {
             if self.is_initial && loaded_first_doc {
                 let open = mods::open_spaces();
-                if let Some(alt) = self.model.spaces.iter().map(|s| s.id.clone()).find(|id| !open.contains(id)) {
+                if let Some(alt) = self
+                    .model
+                    .spaces
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .find(|id| !open.contains(id) && !crate::place::is_space_closed(id))
+                {
                     self.model.active = Some(alt);
                     return Some(true);
                 }
             }
-            self.close_single_window(window, cx);
+            self.close_single_window_without_archiving(window, cx);
             window.remove_window();
             return Some(false);
         }
@@ -333,7 +399,7 @@ impl AppWindow {
             }
             if self.model.active.is_some() {
                 match self.open_space_window(&target_space, None, 1, window, cx) {
-                    Ok((target_window, _)) => {
+                    Ok((target_window, _, _)) => {
                         mods::request_window(target_window, Request::FocusAgent(addr.to_owned()));
                         return false;
                     }
@@ -358,16 +424,19 @@ impl AppWindow {
         if self.model.space(prev).is_some() {
             return false;
         }
+        let recent_key = self.model.recent.first().map(model::Recent::window_state_key);
+        let live_snapshot = self.capture_saved_window(window, cx);
+        crate::place::archive_recent_space_window(prev, recent_key.as_deref(), Some(live_snapshot));
         self.sync_recent_broadcast();
         if self.person.space_per_window && mods::window_count() > 1 {
-            self.close_single_window(window, cx);
+            self.close_single_window_without_archiving(window, cx);
             window.remove_window();
             return true;
         }
         false
     }
 
-    /// `space.close` 移除 Space 后的多窗收尾：同步最近关闭历史，并在 `space_per_window` 下关闭对应专属窗口。
+    /// `space.close` 移除 Space 后的多窗收尾：归档原窗口位置与布局、同步最近关闭历史，并在 `space_per_window` 下关闭对应专属窗口。
     /// 返回 `true` 表示当前窗口已关闭，调用方应直接返回。
     pub(super) fn after_space_closed(
         &mut self,
@@ -376,11 +445,14 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let recent_key = self.model.recent.first().map(model::Recent::window_state_key);
+        let live_snapshot = was_my_active.then(|| self.capture_saved_window(window, cx));
+        crate::place::archive_recent_space_window(id, recent_key.as_deref(), live_snapshot);
         self.sync_recent_broadcast();
         if self.person.space_per_window {
             if was_my_active && mods::window_count() > 1 {
-                // 关闭该 Space 专属窗口前会经 close_single_window -> drain_documents 持久化变更。
-                self.close_single_window(window, cx);
+                // 关闭该 Space 专属窗口前会经 close_single_window_without_archiving -> drain_documents 持久化变更。
+                self.close_single_window_without_archiving(window, cx);
                 window.remove_window();
                 return true;
             }
@@ -405,7 +477,7 @@ impl AppWindow {
             LaunchPostAction::OpenSpaceWindow(space_id) => {
                 // 文档提交后再拉起新 Space 专属窗口，避免新窗口拉到旧快照。
                 match self.open_space_window(&space_id, None, 1, window, cx) {
-                    Ok((window_id, _)) => {
+                    Ok((window_id, _, _)) => {
                         value["window"] = json!(window_id);
                         Ok(value)
                     }
@@ -422,7 +494,7 @@ impl AppWindow {
                     && target_window != self.window_id
                 {
                     mods::request_window(target_window, Request::FocusTab(tab_id));
-                } else if let Ok((target_window, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
+                } else if let Ok((target_window, _, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
                     mods::request_window(target_window, Request::FocusTab(tab_id));
                 }
                 Ok(value)
@@ -459,7 +531,7 @@ impl AppWindow {
                         && target_window != self.window_id
                     {
                         mods::request_window(target_window, Request::FocusTab(tab_id));
-                    } else if let Ok((target_window, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
+                    } else if let Ok((target_window, _, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
                         mods::request_window(target_window, Request::FocusTab(tab_id));
                     }
                 }
@@ -484,7 +556,7 @@ impl AppWindow {
             }
             if self.model.active.is_some() {
                 match self.open_space_window(&target_space, None, 1, window, cx) {
-                    Ok((target_window, _)) => {
+                    Ok((target_window, _, _)) => {
                         mods::request_window(target_window, Request::FocusTab(id.to_owned()));
                     }
                     Err(error) => self.fail(error),
@@ -510,7 +582,7 @@ impl AppWindow {
             }
             if self.model.active.is_some() {
                 match self.open_space_window(&target_space, None, 1, window, cx) {
-                    Ok((target_window, _)) => {
+                    Ok((target_window, _, _)) => {
                         mods::request_window(target_window, Request::FocusPane(pane_id.to_owned()));
                     }
                     Err(error) => self.fail(error),
@@ -569,10 +641,11 @@ impl AppWindow {
             }));
             return;
         }
-        let layout = requested_layout.unwrap_or_else(|| self.layout_name.clone());
         let opened = match &requested_space {
-            Some(id) => self.open_space_window(id, Some(layout.clone()), 1, window, cx),
+            // 未显式指定 layout 时传 None，以便复用该 Space 上次关窗时归档的布局。
+            Some(id) => self.open_space_window(id, requested_layout.clone(), 1, window, cx),
             None => {
+                let layout = requested_layout.unwrap_or_else(|| self.layout_name.clone());
                 let seed_model = self.model.clone();
                 let view = crate::mirror::View::capture(&self.model);
                 let slot_id = crate::place::next_slot_id();
@@ -586,11 +659,11 @@ impl AppWindow {
                     bounds,
                     is_initial: false,
                 };
-                crate::open_additional_window(self.core.clone(), launch, cx).map(|wid| (wid, slot_id))
+                crate::open_additional_window(self.core.clone(), launch, cx).map(|wid| (wid, slot_id, layout))
             }
         };
         match opened {
-            Ok((window_id, slot_id)) => {
+            Ok((window_id, slot_id, layout)) => {
                 self.reply = Some(json!({
                     "window": window_id,
                     "slot": slot_id,
@@ -661,7 +734,7 @@ impl AppWindow {
                     && self.model.active.as_deref() == Some(space_id.as_str())
                     && mods::window_count() > 1
                 {
-                    self.close_single_window(window, cx);
+                    self.close_single_window_without_archiving(window, cx);
                     window.remove_window();
                 }
             }

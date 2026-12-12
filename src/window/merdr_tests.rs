@@ -929,3 +929,344 @@ export default class CallerProbe extends View {
     let fallback = ask(win2_id, json!({ "status": true, "caller_terminal": "t_missing" }), cx);
     assert_eq!(fallback["window"], json!(win2_id));
 }
+
+#[test]
+fn closed_space_stays_closed_on_restart_and_restores_state_on_manual_reopen() {
+    in_own_process("closed_space_restart_flow");
+}
+
+#[gpui::test]
+fn closed_space_restart_flow(cx: &mut gpui::TestAppContext) {
+    use crate::layout::{Axis, Content, Node};
+    use crate::mirror::{Document, View};
+    use crate::mirror_sync::Outcome;
+    use serde_json::json;
+    if !running_alone("closed_space_restart_flow") {
+        return;
+    }
+    let dir = crate::mods::app_dir();
+    crate::mods::write_workspace().unwrap();
+    let probe = r#"
+import { View, div } from "gpui-kit";
+export default class ClosedSpaceProbe extends View {
+  render() { return div(); }
+}
+"#;
+    let mod_dir = dir.join("mods/closed-probe");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(mod_dir.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+    std::fs::write(mod_dir.join("main.js"), probe).unwrap();
+    let base_layout = json!({
+        "id": "root",
+        "type": "row",
+        "children": [
+            { "id": "probe", "type": "block", "content": { "mod": "closed-probe" } },
+            { "id": "main", "type": "block", "content": { "tab": "active" } }
+        ]
+    });
+    let alt_layout = json!({
+        "id": "root",
+        "type": "column",
+        "children": [
+            { "id": "probe", "type": "block", "content": { "mod": "closed-probe" } },
+            { "id": "main", "type": "block", "content": { "tab": "active" } }
+        ]
+    });
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    std::fs::write(dir.join("layouts/test.json"), serde_json::to_string_pretty(&base_layout).unwrap()).unwrap();
+    std::fs::write(dir.join("layouts/alt.json"), serde_json::to_string_pretty(&alt_layout).unwrap()).unwrap();
+
+    // 构造包含 2 个 Space 的文档：s2 下含 2 个 Tab，其中 t2b 为左右分屏以便验证聚焦与缩放恢复。
+    let mut seed = crate::model::Model::default();
+    seed.add_space(
+        "s1",
+        "Alpha",
+        "/alpha",
+        super::Tab::with_pane("t1", "one", Node::block("m1", Content::Mod { name: "closed-probe".into(), props: json!({}) })),
+    );
+    seed.add_space(
+        "s2",
+        "Beta",
+        "/beta",
+        super::Tab::with_pane("t2a", "first", Node::block("m2a", Content::Mod { name: "closed-probe".into(), props: json!({}) })),
+    );
+    let tab_2b = super::Tab {
+        id: "t2b".into(),
+        name: "second".into(),
+        root: Node::container(
+            "t2b",
+            Axis::Row,
+            vec![
+                Node::block("m2b", Content::Mod { name: "closed-probe".into(), props: json!({ "pane": "left" }) }),
+                Node::block("m2c", Content::Mod { name: "closed-probe".into(), props: json!({ "pane": "right" }) }),
+            ],
+        ),
+        focused: Some("m2b".into()),
+        before: Vec::new(),
+        zoomed: None,
+        settled: None,
+        rest: Default::default(),
+    };
+    seed.add_tab("s2", tab_2b);
+    let doc = Document::capture(&seed, None);
+
+    let v1 = View::capture(&seed).with_active("s1".into());
+    let v2 = View::capture(&seed).with_active("s2".into());
+    let initial_session = json!({
+        "windows": [
+            { "id": "main", "view": v1, "layout": "test" },
+            { "id": "w2", "view": v2, "layout": "test" }
+        ]
+    });
+    std::fs::write(dir.join("app-windows.json"), serde_json::to_string_pretty(&initial_session).unwrap()).unwrap();
+
+    cx.update(crate::mods::init);
+    let _ = crate::mods::install_policy();
+    crate::mods::set_shared("layout".into(), json!("test"));
+    crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+    let core = crate::hc::offline();
+
+    let find_handle = |target: u64, cx: &mut gpui::TestAppContext| -> gpui::WindowHandle<super::AppWindow> {
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|w| w.downcast::<super::AppWindow>())
+                .find(|w| w.read(cx).unwrap().window_id == target)
+                .unwrap()
+        })
+    };
+
+    // 1. 打开 s1 与 s2 两扇窗口并灌入初始文档。
+    let (win1_id, win2_id) = cx.update(|cx| {
+        let session = crate::place::load_session(true);
+        assert_eq!(session.len(), 2);
+        let mut ids = Vec::new();
+        for (index, saved) in session.into_iter().enumerate() {
+            let launch = crate::WindowLaunch {
+                slot_id: saved.id,
+                initial_view: saved.view,
+                initial_layout: saved.layout,
+                seed_model: None,
+                pinned_initial_space: None,
+                bounds: crate::place::bounds_for(saved.place.as_ref(), cx),
+                is_initial: index == 0,
+            };
+            ids.push(crate::open_additional_window(core.clone(), launch, cx).unwrap());
+        }
+        (ids[0], ids[1])
+    });
+    cx.run_until_parked();
+
+    let h1 = find_handle(win1_id, cx);
+    let h2 = find_handle(win2_id, cx);
+    for handle in [h1, h2] {
+        cx.update(|cx| {
+            handle
+                .update(cx, |this, window, cx| {
+                    this.documents.entry(String::new()).or_default().connection(true, None, None);
+                    this.documents_updated(None, vec![(String::new(), Outcome::Read(doc.clone(), 1))], window, cx);
+                    this.sync(window, cx);
+                })
+                .unwrap();
+        });
+    }
+    cx.run_until_parked();
+
+    // 2. 在窗口 2（s2）中定制状态：切到 alt 布局、选定 t2b、聚焦并缩放 m2c。
+    cx.update(|cx| {
+        h2.update(cx, |this, window, cx| {
+            let r = this.run_as("layout.switch", json!({ "name": "alt" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            let r = this.run_as("tab.select", json!({ "id": "t2b" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            let r = this.run_as("pane.focus", json!({ "pane": "m2c" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            let r = this.run_as("pane.zoom", json!({ "pane": "m2c" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(this.layout_name, "alt");
+            assert_eq!(this.model.space("s2").unwrap().active.as_deref(), Some("t2b"));
+            assert_eq!(this.model.tab("t2b").unwrap().focused.as_deref(), Some("m2c"));
+            assert_eq!(this.model.tab("t2b").unwrap().zoomed.as_deref(), Some("m2c"));
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+
+    // 3. 手动关闭窗口 2（不关闭 s2 本身）：应从 windows 移除，并归档至 closed_spaces。
+    crate::mods::request_window(win2_id, crate::mods::Request::Run { name: "window.close".into(), args: json!({}) });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 1);
+    assert!(crate::mods::window_for_space("s2").is_none());
+    assert!(crate::place::is_space_closed("s2"));
+
+    let disk_after_close: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("app-windows.json")).unwrap()).unwrap();
+    assert_eq!(disk_after_close["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(disk_after_close["closed_spaces"]["s2"]["layout"], json!("alt"));
+    assert_eq!(disk_after_close["closed_spaces"]["s2"]["view"]["spaces"]["s2"], json!("t2b"));
+    assert_eq!(disk_after_close["closed_spaces"]["s2"]["view"]["tabs"]["t2b"]["focused"], json!("m2c"));
+    assert_eq!(disk_after_close["closed_spaces"]["s2"]["view"]["tabs"]["t2b"]["zoomed"], json!("m2c"));
+
+    // 4. 模拟应用退出并重启：on_app_quit 保存存活窗口，重开时只拉起退出前打开的 s1，不得自动弹出已关窗的 s2。
+    cx.update(|cx| {
+        let live_entries: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<super::AppWindow>())
+            .filter_map(|h| h.update(cx, |this, window, cx| this.capture_saved_window(window, cx)).ok())
+            .collect();
+        crate::place::save_session(live_entries);
+        // 清理退出前的旧窗口实体。
+        h1.update(cx, |this, window, cx| {
+            this.close_mods_now(std::time::Instant::now() + std::time::Duration::from_millis(50), window, cx);
+            crate::mods::unregister_window(this.window_id);
+            window.remove_window();
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 0);
+
+    // 重启加载会话：仅剩 s1 一扇窗口，且 closed_spaces["s2"] 保留。
+    let restarted_win1_id = cx.update(|cx| {
+        let session = crate::place::load_session(true);
+        assert!(crate::place::has_saved_session());
+        assert!(crate::place::is_space_closed("s2"));
+        assert_eq!(session.len(), 1, "restart must only open previously open window s1");
+        let saved = session.into_iter().next().unwrap();
+        let launch = crate::WindowLaunch {
+            slot_id: saved.id,
+            initial_view: saved.view,
+            initial_layout: saved.layout,
+            seed_model: None,
+            pinned_initial_space: None,
+            bounds: crate::place::bounds_for(saved.place.as_ref(), cx),
+            is_initial: true,
+        };
+        crate::open_additional_window(core.clone(), launch, cx).unwrap()
+    });
+    cx.run_until_parked();
+
+    let rh1 = find_handle(restarted_win1_id, cx);
+    cx.update(|cx| {
+        rh1.update(cx, |this, window, cx| {
+            this.documents.entry(String::new()).or_default().connection(true, None, None);
+            this.documents_updated(None, vec![(String::new(), Outcome::Read(doc.clone(), 1))], window, cx);
+            this.sync(window, cx);
+            // 写入一条最新 recent，验证稍后人工恢复 s2 不会用旧快照覆盖 recent。
+            this.model.recent.push(crate::model::Recent {
+                name: "KeepRecent".into(),
+                folder: "/keep-recent".into(),
+                closed_at: Some(42),
+                active_tab: Some(0),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 1, "closed space s2 must stay closed after restart");
+    assert!(crate::mods::window_for_space("s2").is_none());
+
+    // 5. 人工重新打开 s2（space.select）：应弹出独立窗口并完整还原布局 alt、激活 Tab t2b、聚焦与缩放 m2c。
+    cx.update(|cx| {
+        rh1.update(cx, |this, window, cx| {
+            let r = this.run_as("space.select", json!({ "id": "s2" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(this.model.active.as_deref(), Some("s1"));
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 2);
+    let reopened_w2_id = crate::mods::window_for_space("s2").expect("manual reopen should open s2 window");
+    assert!(!crate::place::is_space_closed("s2"));
+
+    let rh2 = find_handle(reopened_w2_id, cx);
+    // 模拟新窗拉回 core 文档后状态仍保持还原值。
+    cx.update(|cx| {
+        rh2.update(cx, |this, window, cx| {
+            this.documents.entry(String::new()).or_default().connection(true, None, None);
+            this.documents_updated(None, vec![(String::new(), Outcome::Read(doc.clone(), 1))], window, cx);
+            this.sync(window, cx);
+            assert_eq!(this.layout_name, "alt");
+            assert_eq!(this.model.active.as_deref(), Some("s2"));
+            assert_eq!(this.model.space("s2").unwrap().active.as_deref(), Some("t2b"));
+            assert_eq!(this.model.tab("t2b").unwrap().focused.as_deref(), Some("m2c"));
+            assert_eq!(this.model.tab("t2b").unwrap().zoomed.as_deref(), Some("m2c"));
+            assert_eq!(this.model.recent.len(), 1);
+            assert_eq!(this.model.recent[0].name, "KeepRecent");
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+
+    // 6. 再次关窗后通过 window.new { space: "s2" }（不传 layout）人工恢复，同样应还原 alt 布局与视图状态。
+    crate::mods::request_window(reopened_w2_id, crate::mods::Request::Run { name: "window.close".into(), args: json!({}) });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 1);
+    assert!(crate::place::is_space_closed("s2"));
+
+    let win_new_id = cx.update(|cx| {
+        rh1.update(cx, |this, window, cx| {
+            let r = this.run_as("window.new", json!({ "space": "s2" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(r["layout"], json!("alt"));
+            r["window"].as_u64().unwrap()
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    let rh2_again = find_handle(win_new_id, cx);
+    cx.update(|cx| {
+        rh2_again
+            .update(cx, |this, _, _| {
+                assert_eq!(this.layout_name, "alt");
+                assert_eq!(this.model.space("s2").unwrap().active.as_deref(), Some("t2b"));
+                assert_eq!(this.model.tab("t2b").unwrap().focused.as_deref(), Some("m2c"));
+                assert_eq!(this.model.tab("t2b").unwrap().zoomed.as_deref(), Some("m2c"));
+            })
+            .unwrap();
+    });
+
+    // 7. 彻底关闭 s2（space.close）：归档窗口布局到 closed_recent_windows（而非 closed_spaces），
+    //    随后 space.reopen 人工恢复时自动还原 alt 布局。
+    cx.update(|cx| {
+        rh1.update(cx, |this, window, cx| {
+            let r = this.run_as("space.close", json!({ "id": "s2", "confirmed": true }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 1);
+    assert!(!crate::place::is_space_closed("s2"));
+    let disk_after_space_close: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("app-windows.json")).unwrap()).unwrap();
+    assert!(disk_after_space_close.get("closed_spaces").is_none());
+    let recent_windows = disk_after_space_close["closed_recent_windows"].as_object().unwrap();
+    assert_eq!(recent_windows.len(), 1);
+    assert_eq!(recent_windows.values().next().unwrap()["layout"], json!("alt"));
+
+    let reopened_recent_wid = cx.update(|cx| {
+        rh1.update(cx, |this, window, cx| {
+            let r = this.run_as("space.reopen", json!({ "index": 1 }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            r["window"].as_u64().unwrap()
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    assert_eq!(crate::mods::window_count(), 2);
+    let rh_reopened = find_handle(reopened_recent_wid, cx);
+    cx.update(|cx| {
+        rh_reopened
+            .update(cx, |this, _, _| {
+                assert_eq!(this.layout_name, "alt");
+            })
+            .unwrap();
+    });
+    let disk_after_reopen: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("app-windows.json")).unwrap()).unwrap();
+    assert!(disk_after_reopen.get("closed_recent_windows").is_none());
+}

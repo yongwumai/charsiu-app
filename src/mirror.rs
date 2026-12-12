@@ -157,6 +157,41 @@ impl View {
         self
     }
 
+    /// 将归档视图中仅属于 `space_id` 的私有状态（激活 Tab、各 Tab 聚焦/缩放/折叠状态）合并进当前视图，
+    /// 不覆盖其他 Space 与最新的 `recent` 列表。
+    pub fn merge_space(&mut self, saved: &Self, space_id: &str, tab_ids: &[String]) {
+        if let Some(active_tab) = saved.spaces.get(space_id) {
+            self.spaces.insert(space_id.to_owned(), active_tab.clone());
+        }
+        for tab_id in tab_ids {
+            if let Some(tab_view) = saved.tabs.get(tab_id) {
+                self.tabs.insert(tab_id.clone(), tab_view.clone());
+            }
+        }
+    }
+
+    /// 仅把当前视图中属于 `space_id` 的激活 Tab、聚焦 Pane、缩放与折叠状态应用到 `model`，
+    /// 供人工重新打开单个 Space 窗口时即时还原首帧状态。
+    pub fn apply_space(&self, model: &mut Model, space_id: &str) {
+        let Some(space) = model.space_mut(space_id) else {
+            return;
+        };
+        if let Some(active_tab) = self.spaces.get(space_id).cloned().flatten().filter(|id| space.tab(id).is_some()) {
+            space.active = Some(active_tab);
+        }
+        for tab in &mut space.tabs {
+            if let Some(v) = self.tabs.get(&tab.id) {
+                tab.focused = v.focused.clone().filter(|id| tab.root.find(id).is_some());
+                tab.zoomed = v.zoomed.as_ref().filter(|id| tab.root.panes().len() >= 2 && tab.root.find(id).is_some()).cloned();
+                tab.before = v.before.iter().filter(|id| tab.root.find(id).is_some()).cloned().collect();
+                tab.settled = v.settled;
+            }
+            if tab.focused.is_none() {
+                tab.focused = tab.root.panes().first().map(|n| n.id.clone());
+            }
+        }
+    }
+
     pub fn capture(model: &Model) -> Self {
         Self {
             active: model.active.clone(),
@@ -379,5 +414,65 @@ mod tests {
     #[test]
     fn fresh_ids_are_not_a_per_screen_counter() {
         assert_ne!(Model::default().fresh_id("p"), Model::default().fresh_id("p"));
+    }
+
+    #[test]
+    fn merge_space_and_apply_space_restore_only_target_space_without_clobbering_recent() {
+        let mut archived_model = Model::default();
+        archived_model.add_space("s1", "Alpha", "/alpha", Tab::new("t1", "one", "p1", "term1"));
+        archived_model.add_space("s2", "Beta", "/beta", Tab::new("t2a", "a", "p2a", "term2a"));
+        archived_model.add_tab("s2", Tab::new("t2b", "b", "p2b", "term2b"));
+        archived_model.split("p2b", Axis::Row, "p2c", "term2c");
+        archived_model.active = Some("s2".into());
+        archived_model.select_tab("t2b");
+        archived_model.focus_pane("p2c");
+        assert!(archived_model.toggle_zoom("p2c"));
+        // 折叠后台 Tab `t2a`，同时保持 `t2b` 为当前激活 Tab。
+        archived_model.settle("t2a", 99);
+        archived_model.recent.push(crate::model::Recent {
+            name: "StaleRecent".into(),
+            folder: "/stale".into(),
+            closed_at: Some(1),
+            active_tab: Some(0),
+            ..Default::default()
+        });
+        let saved_s2 = View::capture(&archived_model);
+
+        let mut live_model = Model::default();
+        live_model.add_space("s1", "Alpha", "/alpha", Tab::new("t1", "one", "p1", "term1"));
+        live_model.add_space("s2", "Beta", "/beta", Tab::new("t2a", "a", "p2a", "term2a"));
+        live_model.add_tab("s2", Tab::new("t2b", "b", "p2b", "term2b"));
+        live_model.split("p2b", Axis::Row, "p2c", "term2c");
+        live_model.active = Some("s1".into());
+        live_model.settle("t1", 7);
+        live_model.select_tab("t2a");
+        live_model.recent.push(crate::model::Recent {
+            name: "LatestRecent".into(),
+            folder: "/latest".into(),
+            closed_at: Some(2),
+            active_tab: Some(0),
+            ..Default::default()
+        });
+
+        let mut merged = View::capture(&live_model).with_active("s2".into());
+        merged.merge_space(&saved_s2, "s2", &["t2a".into(), "t2b".into()]);
+        assert_eq!(merged.active(), Some("s2"));
+        assert_eq!(merged.recent.len(), 1);
+        assert_eq!(merged.recent[0].name, "LatestRecent");
+        assert_eq!(merged.tabs["t1"].settled, Some(7));
+        assert_eq!(merged.spaces["s2"].as_deref(), Some("t2b"));
+        assert_eq!(merged.tabs["t2a"].settled, Some(99));
+        assert_eq!(merged.tabs["t2b"].focused.as_deref(), Some("p2c"));
+        assert_eq!(merged.tabs["t2b"].zoomed.as_deref(), Some("p2c"));
+
+        saved_s2.apply_space(&mut live_model, "s2");
+        assert_eq!(live_model.space("s2").unwrap().active.as_deref(), Some("t2b"));
+        assert_eq!(live_model.tab("t2a").unwrap().settled, Some(99));
+        assert_eq!(live_model.tab("t2b").unwrap().focused.as_deref(), Some("p2c"));
+        assert_eq!(live_model.tab("t2b").unwrap().zoomed.as_deref(), Some("p2c"));
+        // 不影响其他 Space 与最新 recent。
+        assert_eq!(live_model.tab("t1").unwrap().settled, Some(7));
+        assert_eq!(live_model.recent.len(), 1);
+        assert_eq!(live_model.recent[0].name, "LatestRecent");
     }
 }

@@ -7,7 +7,7 @@
 //! mod overlays in `window/movable.rs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -52,17 +52,30 @@ pub struct SavedWindow {
     pub layout: Option<String>,
 }
 
+/// 已归档历史窗口快照的数量上限，避免长期使用导致 `app-windows.json` 无限膨胀。
+const MAX_ARCHIVED_WINDOWS: usize = 32;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct SavedSession {
     #[serde(default)]
     windows: Vec<SavedWindow>,
+    /// 手动关闭窗口但仍存活在 core 中的 Space 快照（按 `space_id` 索引）：
+    /// 重启时不自动弹窗，仅在用户人工再次打开该 Space 时还原窗口位置、布局与 Tab/Pane 视图。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    closed_spaces: BTreeMap<String, SavedWindow>,
+    /// 彻底关闭（`space.close`）的 Space 窗口位置与布局快照（按 `Recent::window_state_key()` 索引）：
+    /// 供 `space.reopen` 人工恢复时还原原窗口几何状态与布局。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    closed_recent_windows: BTreeMap<String, SavedWindow>,
 }
 
 thread_local! {
     /// Primary window's place now, as last seen; written to `window.json` once it settles.
     static NOW: RefCell<Option<Place>> = RefCell::new(load());
-    /// Live multi-window session entries mirrored to `app-windows.json`.
-    static SESSION: RefCell<Vec<SavedWindow>> = const { RefCell::new(Vec::new()) };
+    /// Live multi-window session plus archived closed-space snapshots mirrored to `app-windows.json`.
+    static SESSION: RefCell<SavedSession> = RefCell::new(SavedSession::default());
+    /// 本次启动是否从已存在的 `app-windows.json` 恢复（用于区分首次升级迁移与常规重启）。
+    static HAS_SAVED_SESSION: Cell<bool> = const { Cell::new(false) };
     /// Monotonic counter for generating new window slot ids (`w2`, `w3`, ...).
     static SLOT_SEQ: Cell<u64> = const { Cell::new(1) };
 }
@@ -79,16 +92,28 @@ fn load() -> Option<Place> {
     std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn load_session_from(session_file: &Path, legacy_window_file: &Path, legacy_view_file: &Path, legacy_layout: Option<String>) -> Vec<SavedWindow> {
+fn load_session_from(
+    session_file: &Path,
+    legacy_window_file: &Path,
+    legacy_view_file: &Path,
+    legacy_layout: Option<String>,
+) -> (SavedSession, bool) {
     if let Ok(text) = std::fs::read_to_string(session_file)
         && let Ok(session) = serde_json::from_str::<SavedSession>(&text)
         && !session.windows.is_empty()
     {
-        return session.windows;
+        return (session, true);
     }
     let place = std::fs::read_to_string(legacy_window_file).ok().and_then(|s| serde_json::from_str(&s).ok());
     let view = std::fs::read_to_string(legacy_view_file).ok().and_then(|s| serde_json::from_str(&s).ok());
-    vec![SavedWindow { id: "main".into(), place, view, layout: legacy_layout }]
+    (
+        SavedSession {
+            windows: vec![SavedWindow { id: "main".into(), place, view, layout: legacy_layout }],
+            closed_spaces: BTreeMap::new(),
+            closed_recent_windows: BTreeMap::new(),
+        },
+        false,
+    )
 }
 
 /// 单调递增的会话变更版本号，用于避免 `changed_for` 延迟防抖任务把过期快照覆盖写回 `app-windows.json`。
@@ -139,31 +164,52 @@ pub(crate) fn dedup_session_by_space(windows: Vec<SavedWindow>) -> (Vec<SavedWin
 pub fn load_session(space_per_window: bool) -> Vec<SavedWindow> {
     let dir = crate::mods::app_dir();
     let legacy_layout = crate::mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned));
-    let mut windows = load_session_from(&session_path(), &dir.join("window.json"), &dir.join("view.json"), legacy_layout);
+    let (mut session, from_session_file) =
+        load_session_from(&session_path(), &dir.join("window.json"), &dir.join("view.json"), legacy_layout);
     let mut cleaned = false;
     if space_per_window {
-        let (deduped, changed) = dedup_session_by_space(windows);
-        windows = deduped;
+        let (deduped, changed) = dedup_session_by_space(session.windows);
+        session.windows = deduped;
         cleaned = changed;
     }
-    SESSION.with_borrow_mut(|slot| *slot = windows.clone());
+    // 已打开的 Space 不应同时停留在 closed_spaces 中，保持状态一致。
+    for win in &session.windows {
+        if let Some(space_id) = win.view.as_ref().and_then(|v| v.active())
+            && session.closed_spaces.remove(space_id).is_some()
+        {
+            cleaned = true;
+        }
+    }
+    let windows = session.windows.clone();
+    HAS_SAVED_SESSION.with(|flag| flag.set(from_session_file));
+    SESSION.with_borrow_mut(|slot| *slot = session.clone());
     bump_session_gen();
     if cleaned {
-        write_session_now(&windows);
+        write_session_now(&session);
     }
     windows
 }
 
+/// 返回本次启动是否从已存在的 `app-windows.json` 恢复。
+pub fn has_saved_session() -> bool {
+    HAS_SAVED_SESSION.with(Cell::get)
+}
+
+/// 判断指定 Space 是否曾被用户手动关闭过窗口。
+pub fn is_space_closed(space_id: &str) -> bool {
+    SESSION.with_borrow(|session| session.closed_spaces.contains_key(space_id))
+}
+
 /// Allocates a unique persistent slot id for a newly opened OS window.
 pub fn next_slot_id() -> String {
-    SESSION.with_borrow(|windows| loop {
+    SESSION.with_borrow(|session| loop {
         let next = SLOT_SEQ.with(|seq| {
             let v = seq.get() + 1;
             seq.set(v);
             v
         });
         let candidate = format!("w{next}");
-        if !windows.iter().any(|w| w.id == candidate) {
+        if !session.windows.iter().any(|w| w.id == candidate) {
             return candidate;
         }
     })
@@ -284,33 +330,56 @@ fn write(p: &Place) {
     }
 }
 
-fn write_session_to(file: &Path, windows: &[SavedWindow]) {
-    if windows.is_empty() {
+fn write_session_to(file: &Path, session: &SavedSession) {
+    if session.windows.is_empty() && session.closed_spaces.is_empty() && session.closed_recent_windows.is_empty() {
         return;
     }
-    let session = SavedSession { windows: windows.to_vec() };
-    if let Ok(s) = serde_json::to_string_pretty(&session) {
+    if let Ok(s) = serde_json::to_string_pretty(session) {
         let _ = crate::persist::write_atomic(file, s + "\n");
     }
 }
 
-fn write_session_now(windows: &[SavedWindow]) {
-    write_session_to(&session_path(), windows);
+fn write_session_now(session: &SavedSession) {
+    write_session_to(&session_path(), session);
+}
+
+fn trim_archived_map(map: &mut BTreeMap<String, SavedWindow>) {
+    while map.len() > MAX_ARCHIVED_WINDOWS {
+        let Some(first) = map.keys().next().cloned() else {
+            break;
+        };
+        map.remove(&first);
+    }
+}
+
+/// 合并最新抓取的 `Place` 与已记录的 `previous`：窗口处于最大化/全屏时保留上次窗口化时的矩形尺寸。
+fn merge_place(latest: Option<Place>, previous: Option<Place>) -> Option<Place> {
+    match (latest, previous) {
+        (Some(mut cur), Some(prev)) if cur.state != State::Windowed => {
+            cur.bounds = prev.bounds;
+            Some(cur)
+        }
+        (Some(cur), _) => Some(cur),
+        (None, prev) => prev,
+    }
 }
 
 /// Registers or updates a live OS window in the multi-window session and writes it now.
 pub fn register_window(entry: SavedWindow) {
-    let snapshot = SESSION.with_borrow_mut(|windows| {
-        if let Some(existing) = windows.iter_mut().find(|w| w.id == entry.id) {
+    let snapshot = SESSION.with_borrow_mut(|session| {
+        if let Some(space_id) = entry.view.as_ref().and_then(|v| v.active()) {
+            session.closed_spaces.remove(space_id);
+        }
+        if let Some(existing) = session.windows.iter_mut().find(|w| w.id == entry.id) {
             // 新窗刚创建时可能暂未拿到有效几何尺寸或文档视图，保留已有持久化字段避免被空值覆盖。
-            let place = entry.place.or_else(|| existing.place.clone());
+            let place = merge_place(entry.place, existing.place.clone());
             let view = entry.view.or_else(|| existing.view.clone());
             let layout = entry.layout.or_else(|| existing.layout.clone());
             *existing = SavedWindow { id: entry.id, place, view, layout };
         } else {
-            windows.push(entry);
+            session.windows.push(entry);
         }
-        windows.clone()
+        session.clone()
     });
     bump_session_gen();
     write_session_now(&snapshot);
@@ -318,14 +387,19 @@ pub fn register_window(entry: SavedWindow) {
 
 /// Updates a window's saved view and layout in `app-windows.json`.
 pub fn update_window(slot_id: &str, view: Option<crate::mirror::View>, layout: Option<String>) {
-    let snapshot = SESSION.with_borrow_mut(|windows| {
-        let entry = if let Some(existing) = windows.iter_mut().find(|w| w.id == slot_id) {
+    let snapshot = SESSION.with_borrow_mut(|session| {
+        let mut changed = false;
+        if let Some(space_id) = view.as_ref().and_then(|v| v.active())
+            && session.closed_spaces.remove(space_id).is_some()
+        {
+            changed = true;
+        }
+        let entry = if let Some(existing) = session.windows.iter_mut().find(|w| w.id == slot_id) {
             existing
         } else {
-            windows.push(SavedWindow { id: slot_id.to_owned(), place: None, view: None, layout: None });
-            windows.last_mut().unwrap()
+            session.windows.push(SavedWindow { id: slot_id.to_owned(), place: None, view: None, layout: None });
+            session.windows.last_mut().unwrap()
         };
-        let mut changed = false;
         if view.is_some() && entry.view != view {
             entry.view = view;
             changed = true;
@@ -334,7 +408,7 @@ pub fn update_window(slot_id: &str, view: Option<crate::mirror::View>, layout: O
             entry.layout = layout;
             changed = true;
         }
-        changed.then(|| windows.clone())
+        changed.then(|| session.clone())
     });
     if let Some(snapshot) = snapshot {
         bump_session_gen();
@@ -342,12 +416,13 @@ pub fn update_window(slot_id: &str, view: Option<crate::mirror::View>, layout: O
     }
 }
 
-/// Removes an explicitly closed OS window from `app-windows.json` so the next launch does not reopen it.
+/// Removes an explicitly closed OS window from `app-windows.json` without archiving it
+/// (used when its space itself was closed/removed or when deduplicating a stale restore slot).
 pub fn remove_window(slot_id: &str) {
-    let snapshot = SESSION.with_borrow_mut(|windows| {
-        let before = windows.len();
-        windows.retain(|w| w.id != slot_id);
-        (windows.len() != before).then(|| windows.clone())
+    let snapshot = SESSION.with_borrow_mut(|session| {
+        let before = session.windows.len();
+        session.windows.retain(|w| w.id != slot_id);
+        (session.windows.len() != before).then(|| session.clone())
     });
     if let Some(snapshot) = snapshot {
         bump_session_gen();
@@ -355,7 +430,124 @@ pub fn remove_window(slot_id: &str) {
     }
 }
 
-/// Writes the full list of live windows at app quit so every open window is restored next launch.
+/// 关闭某扇仍存活 Space 的窗口时，将其从 `windows` 移除并把位置、布局与视图状态归档到 `closed_spaces`，
+/// 保证重启 Merdr 不自动弹回，而用户人工重新打开该 Space 时可完整恢复关闭前状态。
+pub fn archive_closed_window(slot_id: &str, space_id: Option<&str>, mut snapshot: SavedWindow) {
+    let saved = SESSION.with_borrow_mut(|session| {
+        let existing = session.windows.iter().position(|w| w.id == slot_id).map(|i| session.windows.remove(i));
+        let mut changed = existing.is_some();
+        if let Some(prev) = existing {
+            snapshot.place = merge_place(snapshot.place, prev.place);
+            if snapshot.view.is_none() {
+                snapshot.view = prev.view;
+            }
+            if snapshot.layout.is_none() {
+                snapshot.layout = prev.layout;
+            }
+        }
+        let key = space_id
+            .map(str::to_owned)
+            .or_else(|| snapshot.view.as_ref().and_then(|v| v.active()).map(str::to_owned));
+        if let Some(key) = key {
+            session.closed_spaces.insert(key, snapshot);
+            trim_archived_map(&mut session.closed_spaces);
+            changed = true;
+        }
+        changed.then(|| session.clone())
+    });
+    if let Some(saved) = saved {
+        bump_session_gen();
+        write_session_now(&saved);
+    }
+}
+
+/// 人工重新打开已关窗的 Space 时取出并移除其归档状态，供窗口恢复位置、布局与 Tab/Pane 视图。
+pub fn take_closed_space(space_id: &str) -> Option<SavedWindow> {
+    let (taken, snapshot) = SESSION.with_borrow_mut(|session| {
+        let taken = session.closed_spaces.remove(space_id);
+        let snapshot = taken.is_some().then(|| session.clone());
+        (taken, snapshot)
+    });
+    if let Some(snapshot) = snapshot {
+        bump_session_gen();
+        write_session_now(&snapshot);
+    }
+    taken
+}
+
+/// 彻底关闭 Space（`space.close` 或最后终端退出）时，将对应窗口的位置与布局转存至 `closed_recent_windows`，
+/// 并清理 `closed_spaces` 中的活体归档，供后续 `space.reopen` 人工恢复时还原窗口状态。
+pub fn archive_recent_space_window(space_id: &str, recent_key: Option<&str>, live_snapshot: Option<SavedWindow>) {
+    let snapshot = SESSION.with_borrow_mut(|session| {
+        let archived_closed = session.closed_spaces.remove(space_id);
+        let live_entry = session
+            .windows
+            .iter()
+            .find(|w| w.view.as_ref().and_then(|v| v.active()) == Some(space_id))
+            .cloned();
+        let mut changed = archived_closed.is_some();
+        if let Some(key) = recent_key {
+            let prev = live_entry.or(archived_closed);
+            let merged = match (live_snapshot, prev) {
+                (Some(mut cur), Some(prev)) => {
+                    cur.place = merge_place(cur.place, prev.place);
+                    cur.layout = cur.layout.or(prev.layout);
+                    Some(SavedWindow { id: String::new(), place: cur.place, view: None, layout: cur.layout })
+                }
+                (Some(cur), None) => Some(SavedWindow { id: String::new(), place: cur.place, view: None, layout: cur.layout }),
+                (None, Some(prev)) => Some(SavedWindow { id: String::new(), place: prev.place, view: None, layout: prev.layout }),
+                (None, None) => None,
+            };
+            if let Some(entry) = merged {
+                session.closed_recent_windows.insert(key.to_owned(), entry);
+                trim_archived_map(&mut session.closed_recent_windows);
+                changed = true;
+            }
+        }
+        changed.then(|| session.clone())
+    });
+    if let Some(snapshot) = snapshot {
+        bump_session_gen();
+        write_session_now(&snapshot);
+    }
+}
+
+/// `space.reopen` 人工恢复历史 Space 时，取出之前归档的窗口位置与布局。
+pub fn take_recent_space_window(recent_key: &str) -> Option<SavedWindow> {
+    let (taken, snapshot) = SESSION.with_borrow_mut(|session| {
+        let taken = session.closed_recent_windows.remove(recent_key);
+        let snapshot = taken.is_some().then(|| session.clone());
+        (taken, snapshot)
+    });
+    if let Some(snapshot) = snapshot {
+        bump_session_gen();
+        write_session_now(&snapshot);
+    }
+    taken
+}
+
+/// `space.forget` 删除单条或全部历史 Space 时，同步清理对应的窗口几何归档。
+pub fn forget_recent_space_windows(keys: Option<&[String]>) {
+    let snapshot = SESSION.with_borrow_mut(|session| {
+        let before = session.closed_recent_windows.len();
+        match keys {
+            Some(list) => {
+                for key in list {
+                    session.closed_recent_windows.remove(key);
+                }
+            }
+            None => session.closed_recent_windows.clear(),
+        }
+        (session.closed_recent_windows.len() != before).then(|| session.clone())
+    });
+    if let Some(snapshot) = snapshot {
+        bump_session_gen();
+        write_session_now(&snapshot);
+    }
+}
+
+/// Writes the full list of live windows at app quit so every open window is restored next launch,
+/// while preserving `closed_spaces` and `closed_recent_windows` archives.
 pub fn save_session(entries: Vec<SavedWindow>) {
     if entries.is_empty() {
         return;
@@ -365,21 +557,29 @@ pub fn save_session(entries: Vec<SavedWindow>) {
     } else {
         entries
     };
-    SESSION.with_borrow_mut(|windows| *windows = entries.clone());
+    let snapshot = SESSION.with_borrow_mut(|session| {
+        for win in &entries {
+            if let Some(space_id) = win.view.as_ref().and_then(|v| v.active()) {
+                session.closed_spaces.remove(space_id);
+            }
+        }
+        session.windows = entries;
+        session.clone()
+    });
     bump_session_gen();
-    write_session_now(&entries);
+    write_session_now(&snapshot);
 }
 
 /// After a window moved or resized: debounced persistence for `app-windows.json`
 /// (and `window.json` for the primary window).
 pub fn changed_for(slot_id: &str, primary: bool, window: &Window, cx: &App) -> Option<Task<()>> {
     let legacy = if primary { note(window, cx) } else { None };
-    let session = SESSION.with_borrow_mut(|windows| {
-        let entry = if let Some(existing) = windows.iter_mut().find(|w| w.id == slot_id) {
+    let session = SESSION.with_borrow_mut(|session| {
+        let entry = if let Some(existing) = session.windows.iter_mut().find(|w| w.id == slot_id) {
             existing
         } else {
-            windows.push(SavedWindow { id: slot_id.to_owned(), place: None, view: None, layout: None });
-            windows.last_mut().unwrap()
+            session.windows.push(SavedWindow { id: slot_id.to_owned(), place: None, view: None, layout: None });
+            session.windows.last_mut().unwrap()
         };
         let place = capture_place(window, cx, entry.place.as_ref())?;
         if entry.place.as_ref() == Some(&place) {
@@ -387,7 +587,7 @@ pub fn changed_for(slot_id: &str, primary: bool, window: &Window, cx: &App) -> O
         }
         entry.place = Some(place);
         let generation = bump_session_gen();
-        Some((generation, windows.clone()))
+        Some((generation, session.clone()))
     });
     if legacy.is_none() && session.is_none() {
         return None;
@@ -399,10 +599,10 @@ pub fn changed_for(slot_id: &str, primary: bool, window: &Window, cx: &App) -> O
             write(&p);
         }
         // 仅当防抖期间会话未发生更新/增删时才落盘，避免用过期快照把已关窗口重新写回磁盘。
-        if let Some((generation, windows)) = session
+        if let Some((generation, snapshot)) = session
             && SESSION_GEN.load(Ordering::SeqCst) == generation
         {
-            write_session_now(&windows);
+            write_session_now(&snapshot);
         }
     }))
 }
@@ -437,22 +637,31 @@ mod tests {
         let v1 = crate::mirror::View::capture(&m);
         std::fs::write(&legacy_view, serde_json::to_string_pretty(&v1).unwrap()).unwrap();
 
-        let fallback = load_session_from(&session_file, &legacy_win, &legacy_view, Some("main".into()));
-        assert_eq!(fallback.len(), 1);
-        assert_eq!(fallback[0].id, "main");
-        assert_eq!(fallback[0].place, Some(p1.clone()));
-        assert_eq!(fallback[0].view, Some(v1.clone()));
-        assert_eq!(fallback[0].layout.as_deref(), Some("main"));
+        let (fallback, from_session_file) = load_session_from(&session_file, &legacy_win, &legacy_view, Some("main".into()));
+        assert!(!from_session_file);
+        assert_eq!(fallback.windows.len(), 1);
+        assert_eq!(fallback.windows[0].id, "main");
+        assert_eq!(fallback.windows[0].place, Some(p1.clone()));
+        assert_eq!(fallback.windows[0].view, Some(v1.clone()));
+        assert_eq!(fallback.windows[0].layout.as_deref(), Some("main"));
 
-        // Multi-window session file takes precedence over legacy files.
+        // Multi-window session file takes precedence over legacy files, preserving closed_spaces archives.
         let p2 = Place { state: State::Windowed, bounds: [132.0, 152.0, 1100.0, 760.0], display: None };
         let v2 = v1.clone().with_active("s2".into());
-        let saved = vec![
-            SavedWindow { id: "main".into(), place: Some(p1), view: Some(v1), layout: Some("main".into()) },
-            SavedWindow { id: "w2".into(), place: Some(p2), view: Some(v2), layout: Some("terminals".into()) },
-        ];
+        let saved = SavedSession {
+            windows: vec![SavedWindow { id: "main".into(), place: Some(p1), view: Some(v1), layout: Some("main".into()) }],
+            closed_spaces: BTreeMap::from([(
+                "s2".into(),
+                SavedWindow { id: "w2".into(), place: Some(p2.clone()), view: Some(v2), layout: Some("terminals".into()) },
+            )]),
+            closed_recent_windows: BTreeMap::from([(
+                "\0name\0Old".into(),
+                SavedWindow { id: String::new(), place: Some(p2), view: None, layout: Some("terminals".into()) },
+            )]),
+        };
         write_session_to(&session_file, &saved);
-        let reloaded = load_session_from(&session_file, &legacy_win, &legacy_view, Some("main".into()));
+        let (reloaded, reloaded_from_file) = load_session_from(&session_file, &legacy_win, &legacy_view, Some("main".into()));
+        assert!(reloaded_from_file);
         assert_eq!(reloaded, saved);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -495,5 +704,43 @@ mod tests {
         assert!(changed_unknown);
         assert_eq!(kept_unknown.len(), 1);
         assert_eq!(kept_unknown[0].id, "main");
+    }
+
+    #[test]
+    fn merge_place_preserves_windowed_bounds_when_maximized_or_fullscreen() {
+        let windowed = Place {
+            state: State::Windowed,
+            bounds: [120.0, 140.0, 1024.0, 720.0],
+            display: Some("disp-1".into()),
+        };
+        let maximized = Place {
+            state: State::Maximized,
+            bounds: [0.0, 0.0, 2560.0, 1440.0],
+            display: Some("disp-1".into()),
+        };
+        let merged = merge_place(Some(maximized), Some(windowed.clone())).unwrap();
+        assert_eq!(merged.state, State::Maximized);
+        assert_eq!(merged.bounds, windowed.bounds);
+
+        let moved = Place {
+            state: State::Windowed,
+            bounds: [300.0, 200.0, 900.0, 650.0],
+            display: Some("disp-2".into()),
+        };
+        assert_eq!(merge_place(Some(moved.clone()), Some(windowed.clone())), Some(moved));
+        assert_eq!(merge_place(None, Some(windowed.clone())), Some(windowed));
+    }
+
+    #[test]
+    fn trim_archived_map_caps_entries_at_limit() {
+        let mut map = BTreeMap::new();
+        for i in 0..(MAX_ARCHIVED_WINDOWS + 8) {
+            map.insert(
+                format!("s{i:02}"),
+                SavedWindow { id: format!("w{i}"), place: None, view: None, layout: Some("main".into()) },
+            );
+        }
+        trim_archived_map(&mut map);
+        assert_eq!(map.len(), MAX_ARCHIVED_WINDOWS);
     }
 }

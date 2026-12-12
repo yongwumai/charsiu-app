@@ -87,6 +87,14 @@ impl AppWindow {
                 return false;
             }
         };
+        let removed_keys = if all {
+            None
+        } else {
+            index
+                .and_then(|idx| idx.checked_sub(1))
+                .and_then(|i| self.model.recent.get(i))
+                .map(|r| vec![r.window_state_key()])
+        };
         let removed = match self.model.forget_recent(index, all) {
             Ok(removed) => removed,
             Err(error) => {
@@ -94,6 +102,8 @@ impl AppWindow {
                 return false;
             }
         };
+        // 同步清理已遗忘历史 Space 对应的窗口几何归档。
+        crate::place::forget_recent_space_windows(removed_keys.as_deref());
         // 立即同步给其他窗口，确保主窗口与其他窗口同步刷新并落盘 view.json / app-windows.json。
         self.sync_recent_broadcast();
         self.answer(Ok(json!({ "removed": removed, "remaining": self.model.recent.len() })));
@@ -285,12 +295,13 @@ impl AppWindow {
             self.model.active = Some(space_id.clone());
         }
 
+        let recent_window = crate::place::take_recent_space_window(&entry.window_state_key());
         let mut opened_window = None;
         if open_in_window {
-            // 先提交新建 Space 文档，再拉起目标窗口；新窗携带 pinned_initial_space 防竞态。
+            // 先提交新建 Space 文档，再拉起目标窗口；新窗携带 pinned_initial_space 防竞态并还原原窗口位置与布局。
             self.flush_documents(false, window, cx);
-            match self.open_space_window(&space_id, None, 1, window, cx) {
-                Ok((id, _)) => opened_window = Some(id),
+            match self.open_space_window_with_saved(&space_id, None, recent_window, 1, window, cx) {
+                Ok((id, _, _)) => opened_window = Some(id),
                 Err(error) => {
                     self.model.active = Some(space_id);
                     return Err(error);
