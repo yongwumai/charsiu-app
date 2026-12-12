@@ -210,14 +210,17 @@ a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
 Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
-only when expanded. For either panel, put `bare` in the layout block's
+only when expanded. Clicking a file opens it in a read-only `file-preview` tab
+in the main workspace (reusing an already-open tab for the same file in that
+space), with syntax highlighting, in-file search, soft-wrap toggle, Markdown
+preview toggle, and live reload on disk changes. For either panel, put `bare` in the layout block's
 `content.props`. For example,
 `"content": { "mod": "files", "props": { "bare": true } }` drops the
 panel's border, rounded corners and background so the layout's surface
 shows through. It uses a 32 pt header without a line beneath it.
 
 Personal layouts can also use the shipped `spaces`, `agents`, `tabs`,
-`pane`, `workspace-chrome`, and `workspace-status` mods.
+`pane`, `file-preview`, `workspace-chrome`, and `workspace-status` mods.
 
 **Herdr's own layouts and mods are read-only.** They are replaced whole
 on every start. Use settings.json for look (fonts, sizes, theme, colors,

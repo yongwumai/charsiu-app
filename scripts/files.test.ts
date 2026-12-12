@@ -16,18 +16,109 @@ const directory = loadDirectory(
   process.platform === "win32" ? "windows" : process.platform,
 );
 
-test("Files previews guest files under / without constructing a UNC path", async () => {
-  const reads: string[] = [];
-  const Files = new Function("View", "readTextFile", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
-    class {}, async (path: string) => { reads.push(path); return null; },
+test("Files opens guest files under / in a file-preview tab without constructing a UNC path", () => {
+  const ran: [string, Record<string, unknown>][] = [];
+  const vm: Record<symbol, unknown> = {};
+  const Files = new Function(
+    "View",
+    "spaces",
+    "panes",
+    "focused",
+    "shared",
+    "run",
+    "globalThis",
+    `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`,
+  )(
+    class {},
+    () => [{ id: "s1", active: true, folder: "/", machine: null, tabs: [{ id: "tab1", name: "Shell" }] }],
+    () => [],
+    () => null,
+    () => null,
+    (cmd: string, args: Record<string, unknown>) => { ran.push([cmd, args]); },
+    vm,
   );
   const files = new Files();
   files.root = "/";
-  files.current = () => true;
-  let pending: Promise<void> | undefined;
-  files.show("etc/hosts", { spawn: (f: (cx: { notify(): void }) => Promise<void>) => { pending = f({ notify() {} }); } });
-  await pending;
-  expect(reads).toEqual(["/etc/hosts"]);
+  files.on = null;
+  files.openFile("etc/hosts");
+  expect(ran).toEqual([
+    [
+      "tab.new",
+      {
+        space: "s1",
+        name: "hosts",
+        mod: "file-preview",
+        props: { path: "/etc/hosts", rel: "etc/hosts", root: "/", on: null, space: "s1" },
+        focus: true,
+      },
+    ],
+  ]);
+});
+
+test("Files deduplicates open file-preview tabs and disambiguates duplicate basenames", () => {
+  const ran: [string, Record<string, unknown>][] = [];
+  const vm: Record<symbol, unknown> = {};
+  const sharedMap: Record<string, Record<string, unknown>> = {
+    p2: { tab: "tab2", space: "s1", path: "/repo/src/index.ts", rel: "src/index.ts", root: "/repo", on: null },
+  };
+  const Files = new Function(
+    "View",
+    "spaces",
+    "panes",
+    "focused",
+    "shared",
+    "run",
+    "globalThis",
+    `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`,
+  )(
+    class {},
+    () => [
+      {
+        id: "s1",
+        active: true,
+        folder: "/repo",
+        machine: null,
+        tabs: [
+          { id: "tab1", name: "Terminal" },
+          { id: "tab2", name: "index.ts" },
+        ],
+      },
+    ],
+    () => [
+      { pane: "p1", terminal: "t1", tab: "tab1", cwd: "/repo/sub" },
+      { pane: "p2", terminal: null, mod: "file-preview", tab: "tab2" },
+    ],
+    () => ({ space: "s1", tab: "tab2", pane: "p2", terminal: null, cwd: null }),
+    (key: string) => (key === "filePreview.panes" ? sharedMap : null),
+    (cmd: string, args: Record<string, unknown>) => { ran.push([cmd, args]); },
+    vm,
+  );
+  const files = new Files();
+  files.root = "/repo";
+  files.on = null;
+
+  // Clicking an already-open file activates its existing tab instead of opening a duplicate.
+  files.openFile("src/index.ts");
+  expect(ran).toEqual([
+    ["tab.select", { id: "tab2" }],
+    ["pane.focus", { pane: "p2" }],
+  ]);
+
+  // Clicking another file with the same basename opens a new tab with parent folder disambiguation.
+  ran.length = 0;
+  files.openFile("test/index.ts");
+  expect(ran).toEqual([
+    [
+      "tab.new",
+      {
+        space: "s1",
+        name: "test/index.ts",
+        mod: "file-preview",
+        props: { path: "/repo/test/index.ts", rel: "test/index.ts", root: "/repo", on: null, space: "s1" },
+        focus: true,
+      },
+    ],
+  ]);
 });
 
 test("Files retries a remote Windows directory with PowerShell on that machine", async () => {

@@ -2031,3 +2031,183 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
 }
+
+#[gpui::test]
+fn file_preview_renders_code_markdown_search_and_headers(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. 打开 Markdown 文件时展示只读工具栏、行数/大小与 Source/Preview 切换按钮；支持打开页内搜索栏。
+    let mut values = fixture(
+        true,
+        json!({
+            "path": "/fixture/project/docs/README.md",
+            "rel": "docs/README.md",
+            "root": "/fixture/project",
+            "on": null,
+            "space": "s1"
+        }),
+        updates("current", "current"),
+    );
+    values.insert("checking".into(), json!(true));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let herdr = module(values, calls.clone()).async_function("readTextFile", move |a| {
+        assert_eq!(a.string(0)?, "/fixture/project/docs/README.md");
+        Ok(std::future::ready(Ok("# Title\n\nhello world\nhello again\n".into())))
+    });
+    let policy = Policy::new()
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(herdr)
+        .unwrap();
+    let root = staged.wrapper(
+        "mods/file-preview",
+        "cx.timer.after(20, cx => { this.openSearch(cx); this.searchQuery = 'hello'; this.recomputeMatches(true); cx.notify(); });",
+    );
+    let window = cx.add_window(|_, _| Empty);
+    let mut session = window
+        .update(cx, |_, window, cx| {
+            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(25));
+    cx.run_until_parked();
+    let tree = window
+        .update(cx, |_, window, cx| {
+            let tree = session.describe(window, cx).unwrap();
+            window.remove_window();
+            tree
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    assert!(tree.contains("fp-toolbar"), "{tree}");
+    assert!(tree.contains("Read-only"), "{tree}");
+    assert!(tree.contains("fp-md-toggle"), "{tree}");
+    assert!(tree.contains("fp-search-bar"), "{tree}");
+    assert!(tree.contains("1 / 2"), "search match count missing: {tree}");
+    assert!(tree.contains("fp-wrap"), "{tree}");
+    assert!(tree.contains("fp-copy-path"), "{tree}");
+    assert!(tree.contains("fp-open-external"), "{tree}");
+
+    // 2. sheet-tabs 与 sheet-pane 针对 file-preview Tab/Pane 渲染文档图标与真实文件名/目录。
+    let mut tab_values = fixture(true, json!({"pane": "p_fp"}), updates("current", "current"));
+    tab_values.insert("checking".into(), json!(true));
+    tab_values.insert(
+        "spaces".into(),
+        json!([
+            {
+                "id": "s1",
+                "index": 1,
+                "name": "Local",
+                "folder": "/fixture/project",
+                "machine": null,
+                "branch": "main",
+                "active": true,
+                "status": null,
+                "tabs": [
+                    {"id": "tab_fp", "index": 1, "name": "README.md", "named": true, "active": true, "status": null, "panes": 1, "zoomed": false, "settled": false, "settled_at": null, "changed_at": null, "working_since": null}
+                ]
+            }
+        ]),
+    );
+    tab_values.insert(
+        "panes".into(),
+        json!([
+            {"pane": "p_fp", "terminal": null, "mod": "file-preview", "tab": "tab_fp", "title": "file-preview", "name": null, "focused": true, "zoomed": false, "movable": false}
+        ]),
+    );
+    let calls_tabs = Rc::new(RefCell::new(Calls::default()));
+    calls_tabs.borrow_mut().shared.insert(
+        "filePreview.panes".into(),
+        json!({"p_fp": {"tab": "tab_fp", "space": "s1", "path": "/fixture/project/docs/README.md", "rel": "docs/README.md", "root": "/fixture/project", "on": null}}),
+    );
+    for (entry, expected) in [
+        ("mods/sheet-tabs", vec!["mods/workspace-chrome/file-text.svg", "README.md"]),
+        ("mods/sheet-pane", vec!["mods/workspace-chrome/file-text.svg", "README.md", "~/project/docs"]),
+        ("mods/tabs", vec!["mods/workspace-chrome/file-text.svg", "README.md"]),
+        ("mods/pane", vec!["mods/workspace-chrome/file-text.svg", "README.md", "~/project/docs"]),
+        ("mods/terminals-pane", vec!["mods/workspace-chrome/file-text.svg", "README.md", "~/project/docs"]),
+    ] {
+        let policy = Policy::new()
+            .with_storage_path(staged.0.join(format!("store-fp-{}.json", entry.replace('/', "-"))))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(module(tab_values.clone(), calls_tabs.clone()))
+            .unwrap();
+        let window = cx.add_window(|_, _| Empty);
+        let tree = window
+            .update(cx, |_, window, cx| {
+                let mut session = DescriptionSession::load(
+                    ShellRuntime::new_isolated().unwrap(),
+                    staged.0.join(entry),
+                    policy,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                let tree = session.describe(window, cx).unwrap();
+                window.remove_window();
+                tree
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for needle in expected {
+            assert!(tree.contains(needle), "{entry} missing {needle}: {tree}");
+        }
+        assert!(!tree.contains("\"file-preview\""), "{entry} leaked raw mod name: {tree}");
+    }
+
+    // 3. Markdown 渲染视图、二进制文件提示与缺失文件提示均正常展示。
+    for (content, setup, expected) in [
+        (Some("# Heading\n\nBody"), Some("cx.timer.after(20, cx => this.setMarkdownMode('rendered', cx));"), "fp-md-scroll"),
+        (Some("abc\0def"), None, "Binary file · no text preview"),
+        (None, None, "This file is no longer available"),
+    ] {
+        let mut case_values = fixture(
+            true,
+            json!({
+                "path": "/fixture/project/docs/README.md",
+                "rel": "docs/README.md",
+                "root": "/fixture/project",
+                "on": null,
+                "space": "s1"
+            }),
+            updates("current", "current"),
+        );
+        case_values.insert("checking".into(), json!(true));
+        let case_calls = Rc::new(RefCell::new(Calls::default()));
+        let reply = content.map(str::to_owned);
+        let herdr = module(case_values, case_calls.clone()).async_function("readTextFile", move |_| {
+            let value = reply.clone().map(HostValue::Str).unwrap_or(HostValue::Null);
+            Ok(std::future::ready(Ok(value)))
+        });
+        let policy = Policy::new()
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(herdr)
+            .unwrap();
+        let root = setup
+            .map(|s| staged.wrapper("mods/file-preview", s))
+            .unwrap_or_else(|| staged.0.join("mods/file-preview"));
+        let window = cx.add_window(|_, _| Empty);
+        let mut session = window
+            .update(cx, |_, window, cx| {
+                DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if setup.is_some() {
+            cx.executor().advance_clock(std::time::Duration::from_millis(25));
+            cx.run_until_parked();
+        }
+        let tree = window
+            .update(cx, |_, window, cx| {
+                let tree = session.describe(window, cx).unwrap();
+                window.remove_window();
+                tree
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(case_calls.borrow().unexpected.is_empty(), "{:?}", case_calls.borrow().unexpected);
+        assert!(tree.contains(expected), "expected {expected}: {tree}");
+    }
+}

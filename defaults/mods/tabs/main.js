@@ -14,9 +14,38 @@ function find(node, id) {
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 
+const SHARED_FILE_PREVIEW_KEY = "filePreview.panes";
+
+function filePreviewMeta(paneId) {
+  if (!paneId) {
+    return null;
+  }
+  const live = globalThis[Symbol.for("merdr.filePreview.v1")]?.live?.get(paneId);
+  if (live) {
+    return live;
+  }
+  const stored = shared(SHARED_FILE_PREVIEW_KEY);
+  if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+    return stored[paneId] ?? null;
+  }
+  return null;
+}
+
+function fileNameOf(path) {
+  if (!path) {
+    return "";
+  }
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : path;
+}
+
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
 function label(tab, lead) {
+  if (lead?.mod === "file-preview") {
+    const meta = filePreviewMeta(lead.pane);
+    return tab.named ? tab.name : (fileNameOf(meta?.path) || "File");
+  }
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? "Terminal";
   if (!lead?.program?.agent) return base;
@@ -104,6 +133,7 @@ export default class Tabs extends View {
     const item = (c, i) => {
       const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
       const program = lead?.program;
+      const isFilePreview = lead?.mod === "file-preview";
       const name = label(c, lead);
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.
@@ -118,6 +148,7 @@ export default class Tabs extends View {
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
+        .when(!program?.icon && isFilePreview, el => el.child(svg("mods/workspace-chrome/file-text.svg").size(14).text_color(t.muted)))
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))

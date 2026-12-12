@@ -1,6 +1,43 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, props, run, theme, home, shared } from "herdr";
+
+const SHARED_FILE_PREVIEW_KEY = "filePreview.panes";
+
+function filePreviewMeta(paneId) {
+  if (!paneId) {
+    return null;
+  }
+  const live = globalThis[Symbol.for("merdr.filePreview.v1")]?.live?.get(paneId);
+  if (live) {
+    return live;
+  }
+  const stored = shared(SHARED_FILE_PREVIEW_KEY);
+  if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+    return stored[paneId] ?? null;
+  }
+  return null;
+}
+
+function fileNameOf(path) {
+  if (!path) {
+    return "";
+  }
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : path;
+}
+
+function parentDirOf(path) {
+  if (!path) {
+    return "";
+  }
+  const trimmed = path.length > 1 ? path.replace(/[\\/]+$/, "") : path;
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (idx < 0) {
+    return "";
+  }
+  return idx === 0 ? "/" : trimmed.slice(0, idx);
+}
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -60,8 +97,19 @@ export default class Pane extends View {
     const t = background ? programInk(base, background) : base;
     // A program that sets no title leaves the terminal's address ("t16"): that isn't a name.
     const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
-    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
-    const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
+    const isFilePreview = p.mod === "file-preview";
+    const fileMeta = isFilePreview ? filePreviewMeta(pane) : null;
+    const name = isFilePreview
+      ? (p.name || fileNameOf(fileMeta?.path) || "File")
+      : (p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal");
+    const pic = isFilePreview
+      ? svg("mods/workspace-chrome/file-text.svg").size(14).flex_none().text_color(p.focused ? t.foreground : t.dim)
+      : icon(p.program, 14, p.focused ? t.foreground : t.dim);
+    const subtitle = isFilePreview
+      ? (fileMeta?.on
+          ? `${fileMeta.on}:${parentDirOf(fileMeta.path) || fileMeta.path}`
+          : folder(parentDirOf(fileMeta?.path) || fileMeta?.root || ""))
+      : (p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd));
     const st = p.status;
     return h_flex()
       .id(`pane-head-${pane}`)
@@ -81,7 +129,7 @@ export default class Pane extends View {
         .on_click((_e, cx) => { cx.stop_propagation(); run("pane.zoom", { pane }); })
         .child(svg("mods/pane/unzoom.svg").size(12))
         .child(`Zoomed · ${all.filter(o => o.tab === p.tab).length} panes`)))
-      .child(div().flex_1().truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
+      .child(div().flex_1().truncate().text_color(t.dim).child(subtitle))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
