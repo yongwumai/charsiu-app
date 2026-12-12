@@ -1,0 +1,254 @@
+#!/bin/bash
+# 打包、Developer ID 签名并公证可对外分发的 Merdr.dmg（本机与 GitHub Actions 共用）。
+#
+# 用法：
+#   scripts/release-macos-merdr-dmg [--build | --prebuilt <bin>] [--version <ver>] [--out <path>] [--skip-notary]
+#
+# 签名凭证（二选一）：
+#   1. CI 模式：设置 APPLE_CERTIFICATE_P12（base64 编码的 .p12）与 APPLE_CERTIFICATE_PASSWORD
+#   2. 本机模式：设置 MERDR_SIGN_IDENTITY 或 ~/.config/merdr-app/sign-identity（需为 Developer ID Application）
+#
+# 公证凭证（二选一，除非传 --skip-notary）：
+#   1. CI 模式：设置 APPLE_API_KEY（.p8 原文）、APPLE_API_KEY_ID、APPLE_API_ISSUER
+#   2. 本机模式：使用 xcrun notarytool store-credentials 存好的钥匙串 profile（默认 merdr-notary，可用 MERDR_NOTARY_PROFILE 覆盖）
+set -euo pipefail
+
+[[ $(uname -s) == Darwin ]] || { echo 'release-macos-merdr-dmg requires macOS.' >&2; exit 1; }
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+
+mode="build"
+prebuilt_bin=""
+version_override=""
+out_path=""
+skip_notary=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build)
+            mode="build"
+            shift
+            ;;
+        --prebuilt)
+            [[ $# -ge 2 ]] || { echo "missing argument for --prebuilt" >&2; exit 2; }
+            mode="prebuilt"
+            prebuilt_bin="$2"
+            shift 2
+            ;;
+        --version)
+            [[ $# -ge 2 ]] || { echo "missing argument for --version" >&2; exit 2; }
+            version_override="$2"
+            shift 2
+            ;;
+        --out)
+            [[ $# -ge 2 ]] || { echo "missing argument for --out" >&2; exit 2; }
+            out_path="$2"
+            shift 2
+            ;;
+        --skip-notary)
+            skip_notary=1
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,16p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+for tool in codesign hdiutil jq xcrun; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "missing required tool: $tool" >&2; exit 1; }
+done
+
+for notice in LICENSE THIRD-PARTY-NOTICES; do
+    [[ -s "$notice" ]] || { echo "missing required file: $notice" >&2; exit 1; }
+done
+
+version="${version_override:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}"
+version="${version:-0.1.20}"
+arch="$(uname -m)"
+if [[ "$arch" == "aarch64" ]]; then
+    arch="arm64"
+fi
+
+if [[ -z "$out_path" ]]; then
+    out_path="dist/Merdr-${version}-macos-${arch}.dmg"
+fi
+mkdir -p "$(dirname "$out_path")"
+
+if [[ "$mode" == "build" ]]; then
+    # 不设置 HERDR_APP_RELEASE=1，避免 Merdr 触发上游 Herdr 自动更新把自己覆盖回原版 Herdr。
+    cargo build --release --locked --bin herdr-app
+    prebuilt_bin="target/release/herdr-app"
+fi
+
+[[ -x "$prebuilt_bin" ]] || { echo "binary not found or not executable: $prebuilt_bin" >&2; exit 1; }
+
+umask 077
+work="$(mktemp -d "${TMPDIR:-/tmp}/merdr-dmg.XXXXXX")"
+work="$(cd "$work" && pwd -P)"
+
+temp_keychain=""
+searched_keychains=()
+sign_keychain_args=()
+
+cleanup() {
+    # 若 create-dmg/hdiutil 中途异常退出，先卸载工作目录下残留挂载卷再清理临时文件。
+    while IFS= read -r device; do
+        if [[ -n "$device" ]]; then
+            hdiutil detach "$device" >/dev/null 2>&1 || true
+        fi
+    done < <(hdiutil info -plist 2>/dev/null | plutil -convert json -o - - 2>/dev/null | jq -r --arg prefix "$work/" \
+        '.images[]? | select(.["image-path"]? // "" | startswith($prefix)) | .["system-entities"][]? | select(has("mount-point")) | .["dev-entry"]' 2>/dev/null || true)
+
+    if [[ -n "$temp_keychain" ]]; then
+        if [[ -n "${searched_keychains[@]+1}" ]]; then
+            security list-keychains -d user -s "${searched_keychains[@]}" >/dev/null 2>&1 || true
+        fi
+        security delete-keychain "$temp_keychain" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 1. 解析签名身份（CI 临时钥匙串或本机登录钥匙串）
+sign_identity=""
+if [[ -n "${APPLE_CERTIFICATE_P12:-}" ]]; then
+    : "${APPLE_CERTIFICATE_PASSWORD:?missing APPLE_CERTIFICATE_PASSWORD}"
+    while IFS= read -r entry; do
+        searched_keychains+=("$entry")
+    done < <(security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
+
+    temp_keychain="$work/signing.keychain-db"
+    printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$work/certificate.p12"
+    kc_pass="$(openssl rand -hex 32)"
+    security create-keychain -p "$kc_pass" "$temp_keychain"
+    security set-keychain-settings -lut 21600 "$temp_keychain"
+    security unlock-keychain -p "$kc_pass" "$temp_keychain"
+    security import "$work/certificate.p12" -k "$temp_keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+    security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$temp_keychain" >/dev/null
+    security list-keychains -d user -s "$temp_keychain" ${searched_keychains[@]+"${searched_keychains[@]}"}
+    sign_keychain_args=(--keychain "$temp_keychain")
+    sign_identity="$(security find-identity -v -p codesigning "$temp_keychain" | awk '/"Developer ID Application:/ {print $2; exit}')"
+    [[ -n "$sign_identity" ]] || { echo "no Developer ID Application identity found in APPLE_CERTIFICATE_P12" >&2; exit 1; }
+else
+    sign_identity="${MERDR_SIGN_IDENTITY:-}"
+    sign_file="$HOME/.config/merdr-app/sign-identity"
+    if [[ -z "$sign_identity" && -f "$sign_file" ]]; then
+        sign_identity="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$sign_file")"
+    fi
+    if [[ -z "$sign_identity" ]]; then
+        sign_identity="$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2; exit}')"
+    fi
+    [[ -n "$sign_identity" ]] || { echo "no Developer ID Application identity configured (set MERDR_SIGN_IDENTITY or ~/.config/merdr-app/sign-identity)" >&2; exit 1; }
+fi
+
+# 2. 装配对外发布的干净 Merdr.app（不写入本机 $HOME 路径，附带 LICENSE 与 THIRD-PARTY-NOTICES）
+app="$work/Merdr.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$prebuilt_bin" "$app/Contents/MacOS/Merdr"
+chmod +x "$app/Contents/MacOS/Merdr"
+cp assets/icons/Herdr.icns "$app/Contents/Resources/Merdr.icns"
+cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>Merdr</string>
+    <key>CFBundleIdentifier</key><string>dev.merdr.app</string>
+    <key>CFBundleName</key><string>Merdr</string>
+    <key>CFBundleDisplayName</key><string>Merdr</string>
+    <key>CFBundleIconFile</key><string>Merdr</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${version}</string>
+    <key>CFBundleVersion</key><string>${version}</string>
+    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Merdr can use the microphone, for example for voice input.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Merdr can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Merdr can use AppleScript to control other apps.</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>LSEnvironment</key><dict/></dict></plist>
+PLIST
+
+# 3. 使用 Developer ID Application 签名 Merdr.app（启用 hardened runtime 并附带 allow-jit 等 entitlements）
+codesign --force --options runtime --timestamp \
+    --entitlements "scripts/macos-entitlements.plist" \
+    ${sign_keychain_args[@]+"${sign_keychain_args[@]}"} \
+    --sign "$sign_identity" "$app"
+codesign --verify --deep --strict "$app"
+
+sig_info="$(codesign -dvv "$app" 2>&1)"
+if [[ "$sig_info" != *"Authority=Developer ID Application:"* ]]; then
+    echo "Merdr.app is not signed with a Developer ID Application certificate:" >&2
+    echo "$sig_info" >&2
+    exit 1
+fi
+
+# 4. 制作 DMG（若安装了 create-dmg 则生成带拖拽背景的窗口，否则回退系统自带 hdiutil）
+dmg="$work/Merdr.dmg"
+mkdir -p "$work/dmg-src"
+ditto "$app" "$work/dmg-src/Merdr.app"
+
+if command -v create-dmg >/dev/null 2>&1 && [[ -f "distribution/macos/dmg/background.png" && -f "distribution/macos/dmg/background@2x.png" ]]; then
+    tiffutil -cathidpicheck "distribution/macos/dmg/background.png" \
+        "distribution/macos/dmg/background@2x.png" -out "$work/background.tiff"
+    create-dmg --volname Merdr --volicon "assets/icons/Herdr.icns" \
+        --window-size 660 400 --background "$work/background.tiff" \
+        --icon-size 128 --icon Merdr.app 165 190 --hide-extension Merdr.app \
+        --app-drop-link 495 190 "$dmg" "$work/dmg-src"
+else
+    ln -s /Applications "$work/dmg-src/Applications"
+    hdiutil create -volname Merdr -srcfolder "$work/dmg-src" -ov -format UDZO "$dmg"
+fi
+
+# 5. 签名 DMG
+codesign --force --timestamp ${sign_keychain_args[@]+"${sign_keychain_args[@]}"} --sign "$sign_identity" "$dmg"
+codesign --verify --strict "$dmg"
+
+# 6. 提交 Apple 公证、钉入票据并执行 Gatekeeper 校验
+if [[ "$skip_notary" -eq 0 ]]; then
+    notary_auth=()
+    if [[ -n "${APPLE_API_KEY:-}" ]]; then
+        : "${APPLE_API_KEY_ID:?missing APPLE_API_KEY_ID}"
+        : "${APPLE_API_ISSUER:?missing APPLE_API_ISSUER}"
+        printf '%s\n' "$APPLE_API_KEY" > "$work/notary.p8"
+        chmod 600 "$work/notary.p8"
+        notary_auth=(--key "$work/notary.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+    else
+        notary_profile="${MERDR_NOTARY_PROFILE:-merdr-notary}"
+        notary_auth=(--keychain-profile "$notary_profile")
+    fi
+
+    notary_status=0
+    xcrun notarytool submit "$dmg" "${notary_auth[@]}" --wait --timeout 30m \
+        --output-format json | tee "$work/submission.json" || notary_status=$?
+
+    if [[ "$notary_status" -ne 0 ]] || ! jq -e '.status == "Accepted"' "$work/submission.json" >/dev/null 2>&1; then
+        sub_id="$(jq -r '.id // empty' "$work/submission.json" 2>/dev/null || true)"
+        if [[ -n "$sub_id" ]]; then
+            echo "Fetching notarization log for submission $sub_id..." >&2
+            xcrun notarytool log "$sub_id" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null 2>&1 || true
+            jq . "$work/notary-log.json" >&2 || true
+        fi
+        echo "DMG notarization failed." >&2
+        exit 1
+    fi
+
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+fi
+
+mv -f "$dmg" "$out_path"
+sha="$(shasum -a 256 "$out_path" | awk '{print $1}')"
+echo "Ready: $out_path"
+echo "SHA256: $sha"
