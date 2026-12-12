@@ -54,7 +54,7 @@ fn main() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let dir = std::env::temp_dir().join(format!("merdr-ghostty-zig-{hash:016x}"));
+        let dir = std::env::temp_dir().join(format!("wakin-ghostty-zig-{hash:016x}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };

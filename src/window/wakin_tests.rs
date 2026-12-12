@@ -1,5 +1,5 @@
-// Merdr 多窗口、单窗单 Space 与最近关闭 Space 恢复专项测试。
-// 通过 `include!("window/merdr_tests.rs")` 挂载在 `window::tests` 内，
+// Wakin 多窗口、单窗单 Space 与最近关闭 Space 恢复专项测试。
+// 通过 `include!("window/wakin_tests.rs")` 挂载在 `window::tests` 内，
 // 保持 `in_own_process` 依赖的 `window::tests::<name>` 精确测试路径不变。
 
 #[test]
@@ -45,7 +45,7 @@ export default class MultiProbe extends View {
         this.model.add_space("s2", "Beta", "/beta", super::Tab::new("t2", "two", "p2", "term2"));
         this.model.active = Some("s1".into());
         this.sync(window, cx);
-        assert_eq!(this.desired_window_title(), "Alpha — Merdr");
+        assert_eq!(this.desired_window_title(), "Alpha — Wakin");
         let reply = this.run_as("window.new", json!({ "space": "s2" }), false, window, cx);
         let win2_id = reply["window"].as_u64().expect("window.new returned window id");
         assert_eq!(reply["space"].as_str(), Some("s2"));
@@ -77,7 +77,7 @@ export default class MultiProbe extends View {
     assert_eq!(status2["windows"], json!(2));
     assert_eq!(status2["space"], json!("s2"));
     let summary2 = ask(win2_id, json!({ "window_summary": true }), cx);
-    assert_eq!(summary2["title"], json!("Beta — Merdr"));
+    assert_eq!(summary2["title"], json!("Beta — Wakin"));
 
     let session_text = std::fs::read_to_string(crate::mods::app_dir().join("app-windows.json")).unwrap();
     let session: serde_json::Value = serde_json::from_str(&session_text).unwrap();
@@ -130,7 +130,7 @@ fn restore_recent_node_rebuilds_nested_splits_mod_panes_sizes_titles_and_cwds() 
     let mut c_seq = 0usize;
     let mut spawned = Vec::new();
     let mut leaves = Vec::new();
-    let rebuilt = super::merdr_reopen::restore_recent_node(
+    let rebuilt = super::wakin_reopen::restore_recent_node(
         &tree,
         &mut || {
             p_seq += 1;

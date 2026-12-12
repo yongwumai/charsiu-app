@@ -265,7 +265,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 }
                 // file-open 快速打开弹窗通过 sh 返回 NUL 分隔的相对文件路径列表。
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open")) => {
-                    Some(json!({"code":0,"stdout":"README.md\u{0}src/main.rs\u{0}src/window/merdr_multi_window.rs\u{0}","stderr":""}))
+                    Some(json!({"code":0,"stdout":"README.md\u{0}src/main.rs\u{0}src/window/wakin_multi_window.rs\u{0}","stderr":""}))
                 }
                 // file-open 校验手动输入路径是文件还是目录。
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("file-open-stat")) => {
@@ -2301,12 +2301,12 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
         "Open in space (1)",
         "Workspace files (3)",
         "README.md",
-        "merdr_multi_window.rs",
+        "wakin_multi_window.rs",
     ] {
         assert!(tree1.contains(needle), "missing {needle}: {tree1}");
     }
 
-    // 2. 模糊筛选 "mmw" 并激活首项：新建 file-preview 只读 Tab 并关闭弹窗。
+    // 2. 模糊筛选 "wmw" 并激活首项：新建 file-preview 只读 Tab 并关闭弹窗。
     let calls2 = Rc::new(RefCell::new(Calls::default()));
     let policy2 = Policy::new()
         .with_storage_path(staged.0.join("store-file-open-2.json"))
@@ -2315,7 +2315,7 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
         .unwrap();
     let root2 = staged.wrapper(
         "mods/file-open",
-        "cx.timer.after(20, cx => { this.filter = 'mmw'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
+        "cx.timer.after(20, cx => { this.filter = 'wmw'; const pick = this.rows().filter(r => r.kind !== 'head'); this.activate(pick[0], cx); });",
     );
     let window2 = cx.add_window(|_, _| Empty);
     let _session2 = window2
@@ -2336,9 +2336,9 @@ fn file_open_dialog_lists_filters_deduplicates_and_opens_preview(cx: &mut TestAp
                 && args.first() == Some(&json!("tab.new"))
                 && args.get(1).and_then(|v| v.get("mod")) == Some(&json!("file-preview"))
                 && args.get(1).and_then(|v| v.get("props")).and_then(|p| p.get("path"))
-                    == Some(&json!("/fixture/project/src/window/merdr_multi_window.rs"))
+                    == Some(&json!("/fixture/project/src/window/wakin_multi_window.rs"))
         }),
-        "expected tab.new for merdr_multi_window.rs: {effects2:?}"
+        "expected tab.new for wakin_multi_window.rs: {effects2:?}"
     );
     assert!(effects2.iter().any(|(name, _)| name == "closeOverlay"), "expected closeOverlay: {effects2:?}");
 

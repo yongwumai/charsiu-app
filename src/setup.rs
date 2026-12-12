@@ -77,8 +77,8 @@ pub struct Setup {
 pub fn open(need: Need, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some("Merdr".into()), ..Default::default() }),
-        app_id: Some("merdr-app".into()),
+        titlebar: Some(TitlebarOptions { title: Some("Wakin".into()), ..Default::default() }),
+        app_id: Some("wakin-app".into()),
         ..Default::default()
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));

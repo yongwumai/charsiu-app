@@ -431,7 +431,7 @@ pub fn remove_window(slot_id: &str) {
 }
 
 /// 关闭某扇仍存活 Space 的窗口时，将其从 `windows` 移除并把位置、布局与视图状态归档到 `closed_spaces`，
-/// 保证重启 Merdr 不自动弹回，而用户人工重新打开该 Space 时可完整恢复关闭前状态。
+/// 保证重启 Wakin 不自动弹回，而用户人工重新打开该 Space 时可完整恢复关闭前状态。
 pub fn archive_closed_window(slot_id: &str, space_id: Option<&str>, mut snapshot: SavedWindow) {
     let saved = SESSION.with_borrow_mut(|session| {
         let existing = session.windows.iter().position(|w| w.id == slot_id).map(|i| session.windows.remove(i));

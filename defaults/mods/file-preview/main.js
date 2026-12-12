@@ -27,7 +27,7 @@ const SHARED_WRAP_KEY = "filePreview.softWrap";
 const SHARED_MD_MODE_KEY = "filePreview.markdownMode";
 
 // 与 files / sheet-tabs / sheet-pane 共享的运行时注册表，用于同一 VM 内的快速去重与状态同步。
-const registry = (globalThis[Symbol.for("merdr.filePreview.v1")] ??= {
+const registry = (globalThis[Symbol.for("wakin.filePreview.v1")] ??= {
   live: new Map(),
   pending: [],
   lastFolder: new Map(),

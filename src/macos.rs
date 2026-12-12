@@ -69,7 +69,7 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
         .map(|name| command(name, &format!("layout.switch:{name}")).checked(Some(name.as_str()) == shown))
         .chain([MenuItem::separator(), command("Next Layout", "layout.switch")]);
     vec![
-        Menu::new("Merdr").items([
+        Menu::new("Wakin").items([
             command("What's New", "app.whats_new"),
             command("Check for Updates…", "app.settings:updates"),
             MenuItem::separator(),
@@ -77,11 +77,11 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            command("Hide Merdr", "app.hide"),
+            command("Hide Wakin", "app.hide"),
             command("Hide Others", "app.hide_others"),
             command("Show All", "app.show_all"),
             MenuItem::separator(),
-            command("Quit Merdr", "app.quit"),
+            command("Quit Wakin", "app.quit"),
         ]),
         Menu::new("File").items([
             command("New Window", "window.new"),
@@ -132,7 +132,7 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
         ]),
         Menu::new("Help").items([
             command("Keyboard Shortcuts", "app.help"),
-            command("Welcome to Merdr", "app.welcome"),
+            command("Welcome to Wakin", "app.welcome"),
             MenuItem::separator(),
             command("Send Feedback…", "app.feedback"),
         ]),
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(key("New Tab").as_deref(), Some("cmd-t"));
         assert_eq!(key("Split Right").as_deref(), Some("cmd-d"));
         assert_eq!(key("Settings…").as_deref(), Some("cmd-,"));
-        assert_eq!(key("Quit Merdr").as_deref(), Some("cmd-q"));
+        assert_eq!(key("Quit Wakin").as_deref(), Some("cmd-q"));
         assert_eq!(key("Copy").as_deref(), Some("cmd-c"));
         assert_eq!(key("Toggle Sidebar").as_deref(), Some("cmd-b"));
         assert_eq!(key("Minimize").as_deref(), Some("cmd-m"));

@@ -1,4 +1,4 @@
-# Merdr macOS 发布工作流：推送 merdr-v* 标签或手动触发时，构建、签名、公证 Merdr.dmg 并发布到 GitHub Releases。
+# Wakin macOS 发布工作流：推送 wakin-v* 标签或手动触发时，构建、签名、公证 Wakin.dmg 并发布到 GitHub Releases。
 # 与上游 .github/workflows/release.yml 隔离，避免后续同步 upstream/master 时产生合并冲突。
 #
 # 需在仓库 Settings -> Secrets and variables -> Actions 中配置 5 个 Secret：
@@ -7,16 +7,16 @@
 #   APPLE_API_KEY              - App Store Connect API .p8 私钥全文
 #   APPLE_API_KEY_ID           - App Store Connect API Key ID
 #   APPLE_API_ISSUER           - App Store Connect API Issuer ID
-name: Merdr macOS Release
+name: Wakin macOS Release
 
 on:
   push:
     tags:
-      - "merdr-v*"
+      - "wakin-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag（留空则按 Cargo.toml 生成 merdr-v<version>）"
+        description: "Release tag（留空则按 Cargo.toml 生成 wakin-v<version>）"
         required: false
         type: string
       draft:
@@ -29,7 +29,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: merdr-release-${{ github.ref }}
+  group: wakin-release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -77,9 +77,9 @@ jobs:
           elif [[ -n "${{ inputs.tag }}" ]]; then
             tag="${{ inputs.tag }}"
           else
-            tag="merdr-v${cargo_ver}"
+            tag="wakin-v${cargo_ver}"
           fi
-          ver="${tag#merdr-v}"
+          ver="${tag#wakin-v}"
           ver="${ver#v}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
@@ -100,18 +100,18 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: merdr-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: wakin-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            merdr-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-
-            merdr-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+            wakin-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-
+            wakin-macos-arm64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
 
       - name: Install DMG tools
         run: brew install create-dmg jq
 
-      - name: Build Merdr release binary
+      - name: Build Wakin release binary
         run: cargo build --release --locked --bin herdr-app
 
-      - name: Package, sign, and notarize Merdr.dmg
+      - name: Package, sign, and notarize Wakin.dmg
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -119,9 +119,9 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
-          chmod +x scripts/release-macos-merdr-dmg
-          out="dist/Merdr-${{ steps.meta.outputs.version }}-macos-arm64.dmg"
-          scripts/release-macos-merdr-dmg \
+          chmod +x scripts/release-macos-wakin-dmg
+          out="dist/Wakin-${{ steps.meta.outputs.version }}-macos-arm64.dmg"
+          scripts/release-macos-wakin-dmg \
             --prebuilt target/release/herdr-app \
             --version "${{ steps.meta.outputs.version }}" \
             --out "$out"
@@ -131,9 +131,9 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: merdr-macos-arm64-dmg
+          name: wakin-macos-arm64-dmg
           path: |
-            dist/Merdr-*.dmg
+            dist/Wakin-*.dmg
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -143,7 +143,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ steps.meta.outputs.tag }}"
-          dmg="dist/Merdr-${{ steps.meta.outputs.version }}-macos-arm64.dmg"
+          dmg="dist/Wakin-${{ steps.meta.outputs.version }}-macos-arm64.dmg"
           draft_flag=()
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.draft }}" == "true" ]]; then
             draft_flag=(--draft)
@@ -152,7 +152,7 @@ jobs:
             gh release upload "$tag" "$dmg" dist/SHA256SUMS.txt --clobber
           else
             gh release create "$tag" "$dmg" dist/SHA256SUMS.txt \
-              --title "Merdr ${{ steps.meta.outputs.version }}" \
+              --title "Wakin ${{ steps.meta.outputs.version }}" \
               --generate-notes \
               ${draft_flag[@]+"${draft_flag[@]}"}
           fi
