@@ -309,7 +309,8 @@ fn window_options(bounds: (WindowBounds, Option<DisplayId>)) -> WindowOptions {
 
 /// Restores all saved OS windows (or opens the primary window on first launch).
 pub fn open_main(core: std::sync::Arc<hc::Core>, cx: &mut App) {
-    let session = place::load_session();
+    let space_per_window = settings::load_person().map_or(true, |p| p.space_per_window);
+    let session = place::load_session(space_per_window);
     for (index, saved) in session.into_iter().enumerate() {
         let launch = WindowLaunch {
             slot_id: saved.id,

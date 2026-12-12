@@ -728,6 +728,23 @@ pub fn window_for_space(space: &str) -> Option<u64> {
         .map(|(&id, _)| id)
 }
 
+/// 返回除 `exclude_window_id` 外正在展示（或启动占位）`space` 的窗口 ID，
+/// 用于单窗单 Space 模式下检测并化解重复 Space 窗口冲突。
+pub fn other_window_for_space(space: &str, exclude_window_id: u64) -> Option<u64> {
+    let router = ROUTER.lock().unwrap();
+    if let Some(active) = router.active
+        && active != exclude_window_id
+        && router.windows.get(&active).is_some_and(|e| e.active_space.as_deref() == Some(space))
+    {
+        return Some(active);
+    }
+    router
+        .windows
+        .iter()
+        .find(|(id, entry)| **id != exclude_window_id && entry.active_space.as_deref() == Some(space))
+        .map(|(&id, _)| id)
+}
+
 /// Returns all space IDs currently claimed by open OS windows.
 pub fn open_spaces() -> HashSet<String> {
     let router = ROUTER.lock().unwrap();

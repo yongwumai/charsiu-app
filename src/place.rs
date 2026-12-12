@@ -7,7 +7,9 @@
 //! mod overlays in `window/movable.rs`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{App, Bounds, DisplayId, Pixels, Task, Window, WindowBounds, point, px, size};
@@ -89,13 +91,66 @@ fn load_session_from(session_file: &Path, legacy_window_file: &Path, legacy_view
     vec![SavedWindow { id: "main".into(), place, view, layout: legacy_layout }]
 }
 
+/// 单调递增的会话变更版本号，用于避免 `changed_for` 延迟防抖任务把过期快照覆盖写回 `app-windows.json`。
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn bump_session_gen() -> u64 {
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// 在 `space_per_window` 模式下按 `view.active` 与槽位 `id` 对会话窗口列表去重，
+/// 每个 Space 仅保留第一扇窗口；返回去重后的窗口列表以及是否发生过裁剪。
+pub(crate) fn dedup_session_by_space(windows: Vec<SavedWindow>) -> (Vec<SavedWindow>, bool) {
+    let before = windows.len();
+    let mut seen_ids = HashSet::new();
+    let mut seen_spaces = HashSet::new();
+    let mut kept_unknown_space = false;
+    let mut out = Vec::with_capacity(before);
+    for win in windows {
+        if !seen_ids.insert(win.id.clone()) {
+            continue;
+        }
+        match win.view.as_ref().and_then(|v| v.active()) {
+            Some(space) => {
+                if !seen_spaces.insert(space.to_owned()) {
+                    continue;
+                }
+            }
+            None => {
+                if kept_unknown_space {
+                    continue;
+                }
+                kept_unknown_space = true;
+            }
+        }
+        out.push(win);
+    }
+    // 已存在明确绑定 Space 的窗口时，清理夹杂其中的无 Space 占位槽位，避免启动加载后回落到默认 Space 撞车。
+    if !seen_spaces.is_empty() && kept_unknown_space {
+        out.retain(|win| win.view.as_ref().and_then(|v| v.active()).is_some());
+    }
+    let changed = out.len() != before;
+    (out, changed)
+}
+
 /// Loads the saved multi-window session from `app-windows.json`, falling back
 /// to legacy `window.json` + `view.json` when no multi-window file exists yet.
-pub fn load_session() -> Vec<SavedWindow> {
+/// 当开启 `space_per_window` 时自动按 Space 去重并在发生清理后回写持久化文件。
+pub fn load_session(space_per_window: bool) -> Vec<SavedWindow> {
     let dir = crate::mods::app_dir();
     let legacy_layout = crate::mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned));
-    let windows = load_session_from(&session_path(), &dir.join("window.json"), &dir.join("view.json"), legacy_layout);
+    let mut windows = load_session_from(&session_path(), &dir.join("window.json"), &dir.join("view.json"), legacy_layout);
+    let mut cleaned = false;
+    if space_per_window {
+        let (deduped, changed) = dedup_session_by_space(windows);
+        windows = deduped;
+        cleaned = changed;
+    }
     SESSION.with_borrow_mut(|slot| *slot = windows.clone());
+    bump_session_gen();
+    if cleaned {
+        write_session_now(&windows);
+    }
     windows
 }
 
@@ -247,12 +302,17 @@ fn write_session_now(windows: &[SavedWindow]) {
 pub fn register_window(entry: SavedWindow) {
     let snapshot = SESSION.with_borrow_mut(|windows| {
         if let Some(existing) = windows.iter_mut().find(|w| w.id == entry.id) {
-            *existing = entry;
+            // 新窗刚创建时可能暂未拿到有效几何尺寸或文档视图，保留已有持久化字段避免被空值覆盖。
+            let place = entry.place.or_else(|| existing.place.clone());
+            let view = entry.view.or_else(|| existing.view.clone());
+            let layout = entry.layout.or_else(|| existing.layout.clone());
+            *existing = SavedWindow { id: entry.id, place, view, layout };
         } else {
             windows.push(entry);
         }
         windows.clone()
     });
+    bump_session_gen();
     write_session_now(&snapshot);
 }
 
@@ -277,6 +337,7 @@ pub fn update_window(slot_id: &str, view: Option<crate::mirror::View>, layout: O
         changed.then(|| windows.clone())
     });
     if let Some(snapshot) = snapshot {
+        bump_session_gen();
         write_session_now(&snapshot);
     }
 }
@@ -289,6 +350,7 @@ pub fn remove_window(slot_id: &str) {
         (windows.len() != before).then(|| windows.clone())
     });
     if let Some(snapshot) = snapshot {
+        bump_session_gen();
         write_session_now(&snapshot);
     }
 }
@@ -298,7 +360,13 @@ pub fn save_session(entries: Vec<SavedWindow>) {
     if entries.is_empty() {
         return;
     }
+    let entries = if crate::settings::get().space_per_window {
+        dedup_session_by_space(entries).0
+    } else {
+        entries
+    };
     SESSION.with_borrow_mut(|windows| *windows = entries.clone());
+    bump_session_gen();
     write_session_now(&entries);
 }
 
@@ -318,7 +386,8 @@ pub fn changed_for(slot_id: &str, primary: bool, window: &Window, cx: &App) -> O
             return None;
         }
         entry.place = Some(place);
-        Some(windows.clone())
+        let generation = bump_session_gen();
+        Some((generation, windows.clone()))
     });
     if legacy.is_none() && session.is_none() {
         return None;
@@ -329,7 +398,10 @@ pub fn changed_for(slot_id: &str, primary: bool, window: &Window, cx: &App) -> O
         if let Some(p) = legacy {
             write(&p);
         }
-        if let Some(windows) = session {
+        // 仅当防抖期间会话未发生更新/增删时才落盘，避免用过期快照把已关窗口重新写回磁盘。
+        if let Some((generation, windows)) = session
+            && SESSION_GEN.load(Ordering::SeqCst) == generation
+        {
             write_session_now(&windows);
         }
     }))
@@ -384,5 +456,44 @@ mod tests {
         assert_eq!(reloaded, saved);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_session_by_space_removes_duplicate_spaces_ids_and_unknown_placeholders() {
+        let mut m = Model::default();
+        m.add_space("s1", "yunyu", "/yunyu", Tab::new("t1", "main", "p1", "term1"));
+        m.add_space("s2", "buji", "/buji", Tab::new("t2", "main", "p2", "term2"));
+        let v1 = crate::mirror::View::capture(&m).with_active("s1".into());
+        let v2 = crate::mirror::View::capture(&m).with_active("s2".into());
+
+        // 同一 Space（s2）存在两条槽位 w2/w3，同时混入重复 id 与无 Space 占位窗口时，只保留每个 Space 的首扇窗口。
+        let dirty = vec![
+            SavedWindow { id: "w4".into(), place: None, view: Some(v1.clone()), layout: Some("main".into()) },
+            SavedWindow { id: "w2".into(), place: None, view: Some(v2.clone()), layout: Some("main".into()) },
+            SavedWindow { id: "w3".into(), place: None, view: Some(v2.clone()), layout: Some("main".into()) },
+            SavedWindow { id: "w4".into(), place: None, view: Some(v2.clone()), layout: Some("main".into()) },
+            SavedWindow { id: "w5".into(), place: None, view: None, layout: Some("main".into()) },
+        ];
+        let (clean, changed) = dedup_session_by_space(dirty);
+        assert!(changed);
+        let ids: Vec<&str> = clean.iter().map(|w| w.id.as_str()).collect();
+        let spaces: Vec<Option<&str>> = clean.iter().map(|w| w.view.as_ref().and_then(|v| v.active())).collect();
+        assert_eq!(ids, vec!["w4", "w2"]);
+        assert_eq!(spaces, vec![Some("s1"), Some("s2")]);
+
+        // 无重复项时保持原样且 changed 为 false。
+        let (again, changed_again) = dedup_session_by_space(clean.clone());
+        assert!(!changed_again);
+        assert_eq!(again, clean);
+
+        // 全为无 Space 占位窗口时，保留唯一一个初始窗口避免启动空窗。
+        let unknowns = vec![
+            SavedWindow { id: "main".into(), place: None, view: None, layout: Some("main".into()) },
+            SavedWindow { id: "w2".into(), place: None, view: None, layout: Some("main".into()) },
+        ];
+        let (kept_unknown, changed_unknown) = dedup_session_by_space(unknowns);
+        assert!(changed_unknown);
+        assert_eq!(kept_unknown.len(), 1);
+        assert_eq!(kept_unknown[0].id, "main");
     }
 }

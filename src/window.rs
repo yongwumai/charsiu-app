@@ -768,6 +768,10 @@ impl AppWindow {
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
+            // 正在关闭或整体退出时不再记录窗口位置，避免把刚删除的槽位重新塞回 app-windows.json。
+            if this.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if let Some(t) = crate::place::changed_for(&this.slot_id, mods::is_primary(this.window_id), window, cx) {
                 this.place_write = Some(t);
             }
@@ -902,10 +906,14 @@ impl AppWindow {
                     });
                     (tick, relist) = (0, true);
                     if this.update_in(cx, |this, window, cx| {
-                        if generation != this.core_generation { return; }
+                        if generation != this.core_generation || this.draining {
+                            return;
+                        }
                         this.documents.entry(String::new()).or_default().connection(true, None, None);
                         this.documents_updated(None, vec![result], window, cx);
-                        this.sync(window, cx);
+                        if !this.draining {
+                            this.sync(window, cx);
+                        }
                     }).is_err() { break; }
                 }
                 let ask_machines = tick.is_multiple_of(5);
@@ -956,11 +964,16 @@ impl AppWindow {
                     this.documents_watching = watching;
                     if watching { this.documents.entry(String::new()).or_default().connection(true, None, None); }
                     let changed = this.documents_updated(machines, vec![], window, cx);
+                    if this.draining {
+                        return;
+                    }
                     match listed {
                         Some(v) => this.terminals_listed(v, window, cx),
                         None => this.tend_terminals(false, window, cx),
                     }
-                    if changed { this.sync(window, cx); }
+                    if changed && !this.draining {
+                        this.sync(window, cx);
+                    }
                     this.fit_hidden_tabs(window, cx);
                     this.flush_documents(refresh, window, cx);
                 }).is_err() { break; }
@@ -1475,7 +1488,8 @@ impl AppWindow {
     fn save(&mut self) {
         // Quitting (also the OS ending the session): programs may end in any
         // order now. Their panes aren't closing; the next start brings them back.
-        if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+        // 正在关闭的单窗口（draining）同样不再回写会话文件，避免把已移除的槽位重新写回。
+        if self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         self.note_pane_folders();
@@ -1929,6 +1943,9 @@ impl AppWindow {
 
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draining {
+            return;
+        }
         self.enroll_link_handlers();
         if self.option_projection_dirty {
             let look = self.shown_chrome().look.clone();
@@ -2099,7 +2116,7 @@ impl AppWindow {
             mods::set_looking(self.window_id, HashSet::new());
         }
         self.share_seen(cx);
-        mods::set_window_space(self.window_id, self.pinned_initial_space.clone().or_else(|| self.model.active.clone()));
+        mods::set_window_space(self.window_id, self.claimed_space());
         self.publish_model(cx);
         self.update_window_title(window);
         self.save();
@@ -2549,8 +2566,38 @@ impl AppWindow {
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
 
+    /// 启动恢复窗口在目标 Space 所属机器的首份文档尚未成功拉回前，保留 `initial_view.active` 作为占位，
+    /// 避免初始化 `sync()` 或首轮短暂 `Unavailable` 把路由中的占位擦成 `None` 导致并发重开同一 Space 窗口。
+    fn waiting_initial_space(&self) -> Option<&str> {
+        let target = self.initial_view.as_ref()?.active()?;
+        let machine = target.split_once('/').map(|(m, _)| m).unwrap_or("");
+        if machine.is_empty() {
+            let loaded = self.documents.get("").is_some_and(|s| s.document.is_some());
+            return (self.model.active.is_none() && !loaded).then_some(target);
+        }
+        if self.model.active.as_deref() == Some(target) {
+            return None;
+        }
+        let local_ready = self.documents.get("").is_some_and(|s| s.document.is_some());
+        if !local_ready {
+            return Some(target);
+        }
+        let remote_waiting = self.documents.get(machine).is_some_and(|s| s.connected && s.document.is_none());
+        remote_waiting.then_some(target)
+    }
+
+    /// 返回当前窗口在进程路由器中应占用的 Space ID。
+    fn claimed_space(&self) -> Option<String> {
+        self.pinned_initial_space
+            .clone()
+            .or_else(|| self.waiting_initial_space().map(str::to_owned))
+            .or_else(|| self.model.active.clone())
+    }
+
     /// Closes only this OS window while other windows remain open in the process.
     pub(super) fn close_single_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 先取消本窗口挂起的几何位置防抖任务，避免关窗后将旧快照覆写回 app-windows.json。
+        self.place_write = None;
         self.drain_documents(false, window, cx);
         self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
         mods::unregister_window(self.window_id);
@@ -2598,6 +2645,9 @@ impl AppWindow {
             self.auto_opened_spaces.insert(active);
         }
         let open = mods::open_spaces();
+        // 把启动时本就已打开（含恢复占位中）的 Space 一并记为已处理，
+        // 避免用户随后手动关掉其中一扇窗口后，在采纳终端或新机器接入时又被自动弹回。
+        self.auto_opened_spaces.extend(open.iter().cloned());
         let uncovered: Vec<String> = self
             .model
             .spaces
@@ -2647,6 +2697,7 @@ impl AppWindow {
                 return false;
             }
         }
+        self.pinned_initial_space = None;
         self.model.active = Some(id);
         true
     }
@@ -2743,6 +2794,7 @@ impl AppWindow {
 
     fn documents_updated(&mut self, machines: Option<Value>, results: Vec<(String, crate::mirror_sync::Outcome)>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use crate::mirror_sync::Outcome;
+        let active_before = self.model.active.clone();
         let mut changed = false;
         let mut wrote_any = false;
         let mut loaded_first_doc = false;
@@ -2843,8 +2895,36 @@ impl AppWindow {
             self.model.spaces.retain(|s| s.machine.as_deref().is_none_or(|m| states.contains_key(m)));
             changed |= before != self.model.spaces.len();
         }
+        // 单窗单 Space 模式下，若启动恢复的旧 Space 槽位已失效，或外部删除了当前 Space 导致
+        // 模型被动回落到已被其他窗口占用的 Space，则在此收敛化解冲突，防止留下两扇同 Space 窗口。
+        let fallback_collision = (loaded_first_doc || (active_before.is_some() && active_before != self.model.active))
+            && self.person.space_per_window
+            && !self.draining
+            && mods::window_count() > 1
+            && self.pinned_initial_space.is_none()
+            && self.waiting_initial_space().is_none();
+        if fallback_collision
+            && let Some(active) = self.model.active.clone()
+            && mods::other_window_for_space(&active, self.window_id).is_some()
+        {
+            if self.is_initial && loaded_first_doc {
+                let open = mods::open_spaces();
+                if let Some(alt) = self.model.spaces.iter().map(|s| s.id.clone()).find(|id| !open.contains(id)) {
+                    self.model.active = Some(alt);
+                    changed = true;
+                } else {
+                    self.close_single_window(window, cx);
+                    window.remove_window();
+                    return false;
+                }
+            } else {
+                self.close_single_window(window, cx);
+                window.remove_window();
+                return false;
+            }
+        }
         if !listing || changed || shown(&self.documents) != was {
-            mods::set_window_space(self.window_id, self.pinned_initial_space.clone().or_else(|| self.model.active.clone()));
+            mods::set_window_space(self.window_id, self.claimed_space());
             self.publish(cx);
             cx.notify();
         }
@@ -4158,13 +4238,40 @@ impl AppWindow {
             "tab.new" => {
                 let Some(focus) = Self::focus(a) else { return self.fail("tab.new focus is true or false") };
                 let name = Self::arg(a, "name").unwrap_or_default();
+                let target_space = Self::owned(a, "space");
+                // 单窗单 Space 模式下跨 Space 新建并聚焦 Tab 时，保持当前窗口留在原 Space，
+                // 提交文档后将焦点路由到目标 Space 的专属窗口，防止两扇窗口变成同一个 Space。
+                let cross_space = self.person.space_per_window
+                    && focus
+                    && self.model.active.is_some()
+                    && target_space.as_deref().is_some_and(|s| self.model.active.as_deref() != Some(s));
+                let local_focus = focus && !cross_space;
                 let r = match Self::owned(a, "mod") {
-                    Some(m) => self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus),
+                    Some(m) => self.new_mod_tab(target_space.clone(), name, m, a.get("props").cloned().unwrap_or(Value::Null), local_focus),
                     // A person's new tab with no space open starts one, as space.new does.
                     None if person && a.get("space").is_none() && self.model.active_space().is_none() => {
                         self.new_space("", Self::owned(a, "folder"), Some(name), Self::argv(a), Self::arg(a, "task"), None, focus, window)
                     }
-                    None => self.new_tab(Self::owned(a, "space"), name, Self::owned(a, "folder"), Self::argv(a), Self::arg(a, "task"), focus, window),
+                    None => self.new_tab(target_space.clone(), name, Self::owned(a, "folder"), Self::argv(a), Self::arg(a, "task"), local_focus, window),
+                };
+                let r = match r {
+                    Ok(val) if cross_space => {
+                        if let (Some(space_id), Some(tab_id)) = (
+                            val.get("space").and_then(Value::as_str).map(str::to_owned),
+                            val.get("tab").and_then(Value::as_str).map(str::to_owned),
+                        ) {
+                            self.flush_documents(false, window, cx);
+                            if let Some(target_window) = mods::window_for_space(&space_id)
+                                && target_window != self.window_id
+                            {
+                                mods::request_window(target_window, Request::FocusTab(tab_id));
+                            } else if let Ok((target_window, _)) = self.open_space_window(&space_id, None, 1, window, cx) {
+                                mods::request_window(target_window, Request::FocusTab(tab_id));
+                            }
+                        }
+                        Ok(val)
+                    }
+                    other => other,
                 };
                 self.answer(r);
             }
@@ -4851,9 +4958,10 @@ impl AppWindow {
                     }
                     return;
                 }
-                // 目标 Space 已在某扇窗口打开时，直接切到对应窗口而不重复开第二扇。
+                // 目标 Space（未传 space 时即当前窗口的 Space）已在某扇窗口打开时，直接切到对应窗口而不重复开第二扇。
+                let target_space = requested_space.clone().or_else(|| self.model.active.clone());
                 if self.person.space_per_window
-                    && let Some(id) = &requested_space
+                    && let Some(id) = &target_space
                     && let Some(existing_wid) = mods::window_for_space(id)
                 {
                     if existing_wid == self.window_id {
@@ -11647,5 +11755,198 @@ export default class ForgetProbe extends View {
         assert!(crate::mods::send_command_for(win2_id, "forget-probe", "after_all"));
         cx.run_until_parked();
         assert_eq!(crate::mods::shared("forget.after_all"), Some(json!([])));
+    }
+
+    #[test]
+    fn space_per_window_restore_keeps_claims_and_prevents_duplicates() {
+        in_own_process("space_per_window_restore_flow");
+    }
+
+    #[gpui::test]
+    fn space_per_window_restore_flow(cx: &mut gpui::TestAppContext) {
+        use crate::layout::{Content, Node};
+        use crate::mirror::{Document, View};
+        use crate::mirror_sync::Outcome;
+        use crate::place::SavedWindow;
+        use serde_json::json;
+        if !running_alone("space_per_window_restore_flow") {
+            return;
+        }
+        let dir = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        let probe = r#"
+import { View, div } from "gpui-kit";
+export default class RestoreProbe extends View {
+  render() { return div(); }
+}
+"#;
+        let mod_dir = dir.join("mods/restore-probe");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+        std::fs::write(mod_dir.join("main.js"), probe).unwrap();
+        let layout = json!({
+            "id": "root",
+            "type": "row",
+            "children": [
+                { "id": "probe", "type": "block", "content": { "mod": "restore-probe" } },
+                { "id": "main", "type": "block", "content": { "tab": "active" } }
+            ]
+        });
+        std::fs::create_dir_all(dir.join("layouts")).unwrap();
+        std::fs::write(dir.join("layouts/test.json"), serde_json::to_string_pretty(&layout).unwrap()).unwrap();
+
+        // 构造含两个 Space 的远端文档，并人为写入一条重复指向 s2 的脏会话记录。
+        let mut seed = crate::model::Model::default();
+        seed.add_space(
+            "s1",
+            "yunyu",
+            "/yunyu",
+            super::Tab::with_pane("t1", "one", Node::block("m1", Content::Mod { name: "restore-probe".into(), props: json!({}) })),
+        );
+        seed.add_space(
+            "s2",
+            "buji",
+            "/buji",
+            super::Tab::with_pane("t2", "two", Node::block("m2", Content::Mod { name: "restore-probe".into(), props: json!({}) })),
+        );
+        let doc = Document::capture(&seed, None);
+        let v1 = View::capture(&seed).with_active("s1".into());
+        let v2 = View::capture(&seed).with_active("s2".into());
+        let v_deleted = View::capture(&seed).with_active("s_deleted".into());
+        let dirty_session = json!({
+            "windows": [
+                { "id": "w4", "view": v1, "layout": "test" },
+                { "id": "w2", "view": v2, "layout": "test" },
+                { "id": "w3", "view": v2, "layout": "test" }
+            ]
+        });
+        std::fs::write(dir.join("app-windows.json"), serde_json::to_string_pretty(&dirty_session).unwrap()).unwrap();
+
+        cx.update(crate::mods::init);
+        let _ = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let core = crate::hc::offline();
+
+        // 1. 按 open_main 的真实流程加载会话并同时打开所有恢复窗口，验证脏记录 w3 已被去重清理。
+        let (win1_id, win2_id) = cx.update(|cx| {
+            let session = crate::place::load_session(true);
+            assert_eq!(session.len(), 2, "duplicate s2 slot should be deduplicated on load");
+            let mut ids = Vec::new();
+            for (index, saved) in session.into_iter().enumerate() {
+                let launch = crate::WindowLaunch {
+                    slot_id: saved.id,
+                    initial_view: saved.view,
+                    initial_layout: saved.layout,
+                    seed_model: None,
+                    pinned_initial_space: None,
+                    bounds: crate::place::bounds_for(saved.place.as_ref(), cx),
+                    is_initial: index == 0,
+                };
+                ids.push(crate::open_additional_window(core.clone(), launch, cx).unwrap());
+            }
+            (ids[0], ids[1])
+        });
+        cx.run_until_parked();
+
+        // 2. 文档尚未拉回前，两扇窗口刚执行完 build -> sync()，但路由中必须仍保留 s1 与 s2 的占位。
+        let open_before_doc = crate::mods::open_spaces();
+        assert!(open_before_doc.contains("s1"), "w4 should keep s1 claim before doc arrives");
+        assert!(open_before_doc.contains("s2"), "w2 should keep s2 claim before doc arrives");
+        assert_eq!(crate::mods::window_count(), 2);
+
+        let find_handle = |target: u64, cx: &mut gpui::TestAppContext| -> gpui::WindowHandle<super::AppWindow> {
+            cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<super::AppWindow>())
+                    .find(|w| w.read(cx).unwrap().window_id == target)
+                    .unwrap()
+            })
+        };
+        let h1 = find_handle(win1_id, cx);
+        let h2 = find_handle(win2_id, cx);
+
+        // 3. 模拟竞态：主窗口 w4 先于次窗口 w2 拿到文档并运行 ensure_space_windows，不得再为 s2 弹出第 3 扇窗。
+        cx.update(|cx| {
+            h1.update(cx, |this, window, cx| {
+                this.documents.entry(String::new()).or_default().connection(true, None, None);
+                this.documents_updated(None, vec![(String::new(), Outcome::Read(doc.clone(), 1))], window, cx);
+                this.sync(window, cx);
+            })
+            .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::mods::window_count(), 2, "ensure_space_windows must not duplicate claimed s2");
+
+        // 次窗口 w2 随后拿到文档，各自稳定停留在 s1 与 s2。
+        cx.update(|cx| {
+            h2.update(cx, |this, window, cx| {
+                this.documents.entry(String::new()).or_default().connection(true, None, None);
+                this.documents_updated(None, vec![(String::new(), Outcome::Read(doc.clone(), 1))], window, cx);
+                this.sync(window, cx);
+            })
+            .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::mods::window_count(), 2);
+        assert_eq!(cx.update(|cx| h1.read(cx).unwrap().model.active.clone()), Some("s1".into()));
+        assert_eq!(cx.update(|cx| h2.read(cx).unwrap().model.active.clone()), Some("s2".into()));
+
+        // 4. 模拟失效恢复槽位（s_deleted 已不在文档中）：加载文档回落到 s1 时撞上 w4，应自动关闭自身去重。
+        let stale_id = cx.update(|cx| {
+            let launch = crate::WindowLaunch {
+                slot_id: "w_stale".into(),
+                initial_view: Some(v_deleted),
+                initial_layout: Some("test".into()),
+                seed_model: None,
+                pinned_initial_space: None,
+                bounds: crate::place::bounds_for(None, cx),
+                is_initial: false,
+            };
+            crate::open_additional_window(core.clone(), launch, cx).unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::mods::window_count(), 3);
+        let h_stale = find_handle(stale_id, cx);
+        cx.update(|cx| {
+            h_stale
+                .update(cx, |this, window, cx| {
+                    this.documents.entry(String::new()).or_default().connection(true, None, None);
+                    this.documents_updated(None, vec![(String::new(), Outcome::Read(doc.clone(), 1))], window, cx);
+                    if !this.draining {
+                        this.sync(window, cx);
+                    }
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::mods::window_count(), 2, "stale slot falling back to an open space must close itself");
+
+        // 5. 脚本调用无参 window.new 与跨 Space tab.new，均不得让两扇窗口指向同一 Space。
+        cx.update(|cx| {
+            h1.update(cx, |this, window, cx| {
+                let dup = this.run_as("window.new", json!({}), false, window, cx);
+                assert_eq!(dup["window"], json!(win1_id));
+                assert_eq!(dup["existing"], json!(true));
+
+                let tab = this.run_as("tab.new", json!({ "space": "s2", "mod": "restore-probe" }), false, window, cx);
+                assert!(tab.get("error").is_none(), "{tab}");
+                assert_eq!(this.model.active.as_deref(), Some("s1"), "cross-space tab.new must keep w4 on s1");
+            })
+            .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::mods::window_count(), 2);
+
+        // 验证持久化文件 app-windows.json 只包含 s1、s2 两扇不重复窗口。
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("app-windows.json")).unwrap()).unwrap();
+        let entries: Vec<SavedWindow> = serde_json::from_value(saved["windows"].clone()).unwrap();
+        assert_eq!(entries.len(), 2);
+        let saved_spaces: std::collections::HashSet<String> = entries
+            .iter()
+            .filter_map(|w| w.view.as_ref().and_then(|v| v.active()).map(str::to_owned))
+            .collect();
+        assert_eq!(saved_spaces, std::collections::HashSet::from(["s1".to_owned(), "s2".to_owned()]));
     }
 }
