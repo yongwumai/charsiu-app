@@ -20,7 +20,7 @@ function findNode(node, id) {
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = (globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map());
-const previewRegistry = (globalThis[Symbol.for("mumi.filePreview.v1")] ??= {
+const previewRegistry = (globalThis[Symbol.for("charsiu.filePreview.v1")] ??= {
   live: new Map(),
   pending: [],
   lastFolder: new Map(),

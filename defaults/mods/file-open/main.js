@@ -35,7 +35,7 @@ const PROBE_DEBOUNCE_MS = 40;
 const SEARCH_DEBOUNCE_MS = 160;
 
 // 与 files / file-preview 共用同一 VM 内的运行时注册表，保证跨入口打开同一文件严格去重。
-const previewRegistry = (globalThis[Symbol.for("mumi.filePreview.v1")] ??= {
+const previewRegistry = (globalThis[Symbol.for("charsiu.filePreview.v1")] ??= {
   live: new Map(),
   pending: [],
   lastFolder: new Map(),

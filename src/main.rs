@@ -45,30 +45,30 @@ mod wsl;
 use gpui::*;
 
 const HELP: &str = "\
-mumi: the Mumi desktop app (multi-window Herdr fork). With no arguments it opens the window.
+charsiu: the Charsiu desktop app (multi-window Herdr fork). With no arguments it opens the window.
 
 Usage:
-  mumi                            open the window
-  mumi windows                    list open windows with their id, space and layout
-  mumi [--window <id>|--current] ls         spaces, their tabs and terminals, in the target window
-  mumi [--window <id>|--current] do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
-  mumi feedback <text>            draft feedback for the person to review and send
-  mumi commands                   every command, its arguments, what it does
-  mumi [--window <id>|--current] status     what the window shows, and any errors
-  mumi [--window <id>|--current] shot [file.png]        save the current window frame (default: herdr-shot.png)
-  mumi check <mod folder>         load a mod once and report what's wrong
-  mumi --skill                    Agent Skill: driving the window, and where hc fits
-  mumi --version
+  charsiu                            open the window
+  charsiu windows                    list open windows with their id, space and layout
+  charsiu [--window <id>|--current] ls         spaces, their tabs and terminals, in the target window
+  charsiu [--window <id>|--current] do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
+  charsiu feedback <text>            draft feedback for the person to review and send
+  charsiu commands                   every command, its arguments, what it does
+  charsiu [--window <id>|--current] status     what the window shows, and any errors
+  charsiu [--window <id>|--current] shot [file.png]        save the current window frame (default: herdr-shot.png)
+  charsiu check <mod folder>         load a mod once and report what's wrong
+  charsiu --skill                    Agent Skill: driving the window, and where hc fits
+  charsiu --version
 
-Inside a Mumi terminal (MUMI_ENV=1 or HC_TERMINAL_ID set), omitted --window/--pane targets
+Inside a Charsiu terminal (CHARSIU_ENV=1 or HC_TERMINAL_ID set), omitted --window/--pane targets
 automatically follow the calling terminal; pass --current to require that match strictly.
-AI agents controlling panes/tabs/spaces: run `mumi commands` or `mumi --skill`.
+AI agents controlling panes/tabs/spaces: run `charsiu commands` or `charsiu --skill`.
 
 The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
-Home: ~/.config/mumi-app (MUMI_APP_HOME picks another).
+Home: ~/.config/charsiu-app (CHARSIU_APP_HOME picks another).
 ";
 
 /// The folder tests put their scratch data in: `HERDR_TEST_TMPDIR` if set, else /var/tmp.
@@ -119,7 +119,7 @@ fn main() {
     // `herdr-app check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
         if args[1] == "check" && let Err(error) = prepare_wsl_check() {
-            eprintln!("mumi check: {error}");
+            eprintln!("charsiu check: {error}");
             std::process::exit(1);
         }
         mods::install_check_policy();
@@ -132,7 +132,7 @@ fn main() {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("mumi check: {error:#}");
+                    eprintln!("charsiu check: {error:#}");
                     std::process::exit(1);
                 }
             }
@@ -150,9 +150,9 @@ fn main() {
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        Some("-V" | "--version" | "version") => return println!("mumi {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version" | "version") => return println!("charsiu {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
-            eprint!("mumi: unknown argument {other:?}\n\n{HELP}");
+            eprint!("charsiu: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
         }
     }
@@ -189,7 +189,7 @@ fn main() {
                 // One that can't serve this app gets the screen that fixes it.
                 Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
                 Err(e) => {
-                    eprintln!("mumi: {e:#}");
+                    eprintln!("charsiu: {e:#}");
                     Err(setup::Need::connection(e))
                 }
             }
@@ -204,7 +204,7 @@ fn main() {
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
     if let Err(e) = mods::write_workspace() {
-        eprintln!("mumi: cannot write {}: {e}", mods::app_dir().display());
+        eprintln!("charsiu: cannot write {}: {e}", mods::app_dir().display());
     }
 
     gpui_platform::application()
@@ -289,7 +289,7 @@ fn window_options(bounds: (WindowBounds, Option<DisplayId>)) -> WindowOptions {
         // macOS: always see-through, so a layout can draw its own title bar
         // live; the app drags the window (window/titlebar.rs).
         titlebar: Some(TitlebarOptions {
-            title: Some("Mumi".into()),
+            title: Some("Charsiu".into()),
             // Windows: hidden for good (it can't change live); the app draws it.
             appears_transparent: cfg!(any(target_os = "macos", windows)),
             traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
@@ -299,14 +299,15 @@ fn window_options(bounds: (WindowBounds, Option<DisplayId>)) -> WindowOptions {
         // system's off on the first render, while KWin maps the window, shrinks
         // it to 20x20; turning it on later (a "system" layout) is fine.
         window_decorations: Some(WindowDecorations::Client),
-        // Mumi keeps its own Dock icon and app_id separate from Herdr.
+        // Charsiu keeps its own Dock icon and app_id separate from Herdr.
         app_id: Some(
-            std::env::var("MUMI_APP_ID")
+            std::env::var("CHARSIU_APP_ID")
                 .ok()
                 .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("MUMI_APP_ID").ok().filter(|s| !s.is_empty()))
                 .or_else(|| std::env::var("WAKIN_APP_ID").ok().filter(|s| !s.is_empty()))
                 .or_else(|| std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "mumi-app".into()),
+                .unwrap_or_else(|| "charsiu-app".into()),
         ),
         ..Default::default()
     }

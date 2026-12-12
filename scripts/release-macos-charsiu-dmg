@@ -1,19 +1,19 @@
 #!/bin/bash
-# 打包、Developer ID 签名并公证可对外分发的 Mumi.dmg（本机与 GitHub Actions 共用）。
+# 打包、Developer ID 签名并公证可对外分发的 Charsiu.dmg（本机与 GitHub Actions 共用）。
 #
 # 用法：
-#   scripts/release-macos-mumi-dmg [--build | --prebuilt <bin>] [--version <ver>] [--out <path>] [--skip-notary]
+#   scripts/release-macos-charsiu-dmg [--build | --prebuilt <bin>] [--version <ver>] [--out <path>] [--skip-notary]
 #
 # 签名凭证（二选一）：
 #   1. CI 模式：设置 APPLE_CERTIFICATE_P12（base64 编码的 .p12）与 APPLE_CERTIFICATE_PASSWORD
-#   2. 本机模式：设置 MUMI_SIGN_IDENTITY 或 ~/.config/mumi-app/sign-identity（需为 Developer ID Application）
+#   2. 本机模式：设置 CHARSIU_SIGN_IDENTITY 或 ~/.config/charsiu-app/sign-identity（需为 Developer ID Application）
 #
 # 公证凭证（二选一，除非传 --skip-notary）：
 #   1. CI 模式：设置 APPLE_API_KEY（.p8 原文）、APPLE_API_KEY_ID、APPLE_API_ISSUER
-#   2. 本机模式：使用 xcrun notarytool store-credentials 存好的钥匙串 profile（默认 mumi-notary，可用 MUMI_NOTARY_PROFILE 覆盖）
+#   2. 本机模式：使用 xcrun notarytool store-credentials 存好的钥匙串 profile（默认 charsiu-notary，可用 CHARSIU_NOTARY_PROFILE 覆盖）
 set -euo pipefail
 
-[[ $(uname -s) == Darwin ]] || { echo 'release-macos-mumi-dmg requires macOS.' >&2; exit 1; }
+[[ $(uname -s) == Darwin ]] || { echo 'release-macos-charsiu-dmg requires macOS.' >&2; exit 1; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
@@ -78,12 +78,12 @@ if [[ "$arch" == "aarch64" ]]; then
 fi
 
 if [[ -z "$out_path" ]]; then
-    out_path="dist/Mumi-${version}-macos-${arch}.dmg"
+    out_path="dist/Charsiu-${version}-macos-${arch}.dmg"
 fi
 mkdir -p "$(dirname "$out_path")"
 
 if [[ "$mode" == "build" ]]; then
-    # 不设置 HERDR_APP_RELEASE=1，避免 Mumi 触发上游 Herdr 自动更新把自己覆盖回原版 Herdr。
+    # 不设置 HERDR_APP_RELEASE=1，避免 Charsiu 触发上游 Herdr 自动更新把自己覆盖回原版 Herdr。
     cargo build --release --locked --bin herdr-app
     prebuilt_bin="target/release/herdr-app"
 fi
@@ -91,7 +91,7 @@ fi
 [[ -x "$prebuilt_bin" ]] || { echo "binary not found or not executable: $prebuilt_bin" >&2; exit 1; }
 
 umask 077
-work="$(mktemp -d "${TMPDIR:-/tmp}/mumi-dmg.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/charsiu-dmg.XXXXXX")"
 work="$(cd "$work" && pwd -P)"
 
 temp_keychain=""
@@ -140,46 +140,46 @@ if [[ -n "${APPLE_CERTIFICATE_P12:-}" ]]; then
     sign_identity="$(security find-identity -v -p codesigning "$temp_keychain" | awk '/"Developer ID Application:/ {print $2; exit}')"
     [[ -n "$sign_identity" ]] || { echo "no Developer ID Application identity found in APPLE_CERTIFICATE_P12" >&2; exit 1; }
 else
-    sign_identity="${MUMI_SIGN_IDENTITY:-${WAKIN_SIGN_IDENTITY:-}}"
-    sign_file="$HOME/.config/mumi-app/sign-identity"
+    sign_identity="${CHARSIU_SIGN_IDENTITY:-${MUMI_SIGN_IDENTITY:-${WAKIN_SIGN_IDENTITY:-}}}"
+    sign_file="$HOME/.config/charsiu-app/sign-identity"
     if [[ -z "$sign_identity" && -f "$sign_file" ]]; then
         sign_identity="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$sign_file")"
     fi
     if [[ -z "$sign_identity" ]]; then
         sign_identity="$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2; exit}')"
     fi
-    [[ -n "$sign_identity" ]] || { echo "no Developer ID Application identity configured (set MUMI_SIGN_IDENTITY or ~/.config/mumi-app/sign-identity)" >&2; exit 1; }
+    [[ -n "$sign_identity" ]] || { echo "no Developer ID Application identity configured (set CHARSIU_SIGN_IDENTITY or ~/.config/charsiu-app/sign-identity)" >&2; exit 1; }
 fi
 
-# 2. 装配对外发布的干净 Mumi.app（不写入本机 $HOME 路径，附带 LICENSE 与 THIRD-PARTY-NOTICES）
-app="$work/Mumi.app"
+# 2. 装配对外发布的干净 Charsiu.app（不写入本机 $HOME 路径，附带 LICENSE 与 THIRD-PARTY-NOTICES）
+app="$work/Charsiu.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$prebuilt_bin" "$app/Contents/MacOS/Mumi"
-chmod +x "$app/Contents/MacOS/Mumi"
-cp assets/icons/Herdr.icns "$app/Contents/Resources/Mumi.icns"
+cp "$prebuilt_bin" "$app/Contents/MacOS/Charsiu"
+chmod +x "$app/Contents/MacOS/Charsiu"
+cp assets/icons/Herdr.icns "$app/Contents/Resources/Charsiu.icns"
 cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleExecutable</key><string>Mumi</string>
-    <key>CFBundleIdentifier</key><string>dev.mumi.app</string>
-    <key>CFBundleName</key><string>Mumi</string>
-    <key>CFBundleDisplayName</key><string>Mumi</string>
-    <key>CFBundleIconFile</key><string>Mumi</string>
+    <key>CFBundleExecutable</key><string>Charsiu</string>
+    <key>CFBundleIdentifier</key><string>dev.charsiu.app</string>
+    <key>CFBundleName</key><string>Charsiu</string>
+    <key>CFBundleDisplayName</key><string>Charsiu</string>
+    <key>CFBundleIconFile</key><string>Charsiu</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${version}</string>
     <key>CFBundleVersion</key><string>${version}</string>
-    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Mumi can use the microphone, for example for voice input.</string>
-    <key>NSCameraUsageDescription</key><string>Terminal programs running in Mumi can use the camera.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Mumi can use AppleScript to control other apps.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Charsiu can use the microphone, for example for voice input.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Charsiu can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Charsiu can use AppleScript to control other apps.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSEnvironment</key><dict/></dict></plist>
 PLIST
 
-# 3. 使用 Developer ID Application 签名 Mumi.app（启用 hardened runtime 并附带 allow-jit 等 entitlements）
+# 3. 使用 Developer ID Application 签名 Charsiu.app（启用 hardened runtime 并附带 allow-jit 等 entitlements）
 codesign --force --options runtime --timestamp \
     --entitlements "scripts/macos-entitlements.plist" \
     ${sign_keychain_args[@]+"${sign_keychain_args[@]}"} \
@@ -188,26 +188,26 @@ codesign --verify --deep --strict "$app"
 
 sig_info="$(codesign -dvv "$app" 2>&1)"
 if [[ "$sig_info" != *"Authority=Developer ID Application:"* ]]; then
-    echo "Mumi.app is not signed with a Developer ID Application certificate:" >&2
+    echo "Charsiu.app is not signed with a Developer ID Application certificate:" >&2
     echo "$sig_info" >&2
     exit 1
 fi
 
 # 4. 制作 DMG（若安装了 create-dmg 则生成带拖拽背景的窗口，否则回退系统自带 hdiutil）
-dmg="$work/Mumi.dmg"
+dmg="$work/Charsiu.dmg"
 mkdir -p "$work/dmg-src"
-ditto "$app" "$work/dmg-src/Mumi.app"
+ditto "$app" "$work/dmg-src/Charsiu.app"
 
 if command -v create-dmg >/dev/null 2>&1 && [[ -f "distribution/macos/dmg/background.png" && -f "distribution/macos/dmg/background@2x.png" ]]; then
     tiffutil -cathidpicheck "distribution/macos/dmg/background.png" \
         "distribution/macos/dmg/background@2x.png" -out "$work/background.tiff"
-    create-dmg --volname Mumi --volicon "assets/icons/Herdr.icns" \
+    create-dmg --volname Charsiu --volicon "assets/icons/Herdr.icns" \
         --window-size 660 400 --background "$work/background.tiff" \
-        --icon-size 128 --icon Mumi.app 165 190 --hide-extension Mumi.app \
+        --icon-size 128 --icon Charsiu.app 165 190 --hide-extension Charsiu.app \
         --app-drop-link 495 190 "$dmg" "$work/dmg-src"
 else
     ln -s /Applications "$work/dmg-src/Applications"
-    hdiutil create -volname Mumi -srcfolder "$work/dmg-src" -ov -format UDZO "$dmg"
+    hdiutil create -volname Charsiu -srcfolder "$work/dmg-src" -ov -format UDZO "$dmg"
 fi
 
 # 5. 签名 DMG
@@ -224,7 +224,7 @@ if [[ "$skip_notary" -eq 0 ]]; then
         chmod 600 "$work/notary.p8"
         notary_auth=(--key "$work/notary.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
     else
-        notary_profile="${MUMI_NOTARY_PROFILE:-mumi-notary}"
+        notary_profile="${CHARSIU_NOTARY_PROFILE:-charsiu-notary}"
         notary_auth=(--keychain-profile "$notary_profile")
     fi
 

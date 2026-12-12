@@ -1,4 +1,4 @@
-//! Mumi 最近关闭 Space 历史记录与完整恢复（`space.reopen` / `space.forget`）。
+//! Charsiu 最近关闭 Space 历史记录与完整恢复（`space.reopen` / `space.forget`）。
 //!
 //! 从 `src/window.rs` 抽离，降低与上游 Herdr 同步时的核心文件冲突面。
 

@@ -28,7 +28,7 @@ fn reply_timeout(cmd: &Value) -> Duration {
 }
 
 fn socket() -> PathBuf {
-    mods::app_dir().join("mumi.sock")
+    mods::app_dir().join("charsiu.sock")
 }
 
 /// Serves the control socket for this process, dynamically routing each request
@@ -36,7 +36,7 @@ fn socket() -> PathBuf {
 pub fn listen() {
     let path = socket();
     if UnixStream::connect(&path).is_ok() {
-        tracing::warn!("another Mumi is serving {}; `mumi do` goes there", path.display());
+        tracing::warn!("another Charsiu is serving {}; `charsiu do` goes there", path.display());
         return;
     }
     let _ = std::fs::remove_file(&path);
@@ -116,7 +116,7 @@ fn raise_running_at(path: &std::path::Path) -> bool {
 
 /// Parses CLI arguments into the control socket JSON payload plus the subcommand verb.
 /// When `--window` is omitted, attaches `caller_terminal` (from `HC_TERMINAL_ID`) so commands
-/// invoked inside a Mumi terminal automatically target their owning window and pane.
+/// invoked inside a Charsiu terminal automatically target their owning window and pane.
 fn parse_client_request<'a>(args: &'a [String], caller_terminal: Option<&str>) -> Result<(Value, &'a str), String> {
     let caller_terminal = caller_terminal.filter(|s| !s.is_empty());
     let (target_window, strict_caller, rest) = match args.first().map(String::as_str) {
@@ -131,7 +131,7 @@ fn parse_client_request<'a>(args: &'a [String], caller_terminal: Option<&str>) -
         }
         Some("--current") => {
             if caller_terminal.is_none() {
-                return Err("--current requires HC_TERMINAL_ID (not running inside a Mumi/Herdr terminal)".into());
+                return Err("--current requires HC_TERMINAL_ID (not running inside a Charsiu/Herdr terminal)".into());
             }
             (None, true, &args[1..])
         }
@@ -154,7 +154,7 @@ fn parse_client_request<'a>(args: &'a [String], caller_terminal: Option<&str>) -
             let a = parse_args(tail)?;
             json!({ "do": command, "args": a })
         }
-        _ => return Err("usage: mumi [--window <id>|--current] ls | mumi windows | mumi commands | mumi [--window <id>|--current] status | mumi [--window <id>|--current] shot [file.png] | mumi [--window <id>|--current] do <command> [--arg value ... | json]".into()),
+        _ => return Err("usage: charsiu [--window <id>|--current] ls | charsiu windows | charsiu commands | charsiu [--window <id>|--current] status | charsiu [--window <id>|--current] shot [file.png] | charsiu [--window <id>|--current] do <command> [--arg value ... | json]".into()),
     };
     if let Some(obj) = cmd.as_object_mut() {
         if let Some(id) = target_window {
@@ -189,7 +189,7 @@ pub fn client(args: &[String]) -> i32 {
             eprintln!("Herdr must be open to review and send this feedback. Nothing was sent; core version and layout will reflect the open window.");
             return 1;
         }
-        Err(e) => return fail(&format!("no Mumi window at {}: {e}", socket().display())),
+        Err(e) => return fail(&format!("no Charsiu window at {}: {e}", socket().display())),
     };
     let _ = stream.set_read_timeout(Some(reply_timeout(&cmd) + Duration::from_secs(5)));
     let mut line = String::new();
@@ -262,7 +262,7 @@ pub fn save_shot<C: gpui::AppContext>(
 }
 
 fn fail(message: &str) -> i32 {
-    eprintln!("mumi: {message}");
+    eprintln!("charsiu: {message}");
     2
 }
 

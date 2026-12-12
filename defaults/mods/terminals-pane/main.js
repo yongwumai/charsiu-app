@@ -10,7 +10,7 @@ function filePreviewMeta(paneId) {
   if (!paneId) {
     return null;
   }
-  const live = globalThis[Symbol.for("mumi.filePreview.v1")]?.live?.get(paneId);
+  const live = globalThis[Symbol.for("charsiu.filePreview.v1")]?.live?.get(paneId);
   if (live) {
     return live;
   }

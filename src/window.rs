@@ -7,13 +7,13 @@
 use crate::hc::Core;
 mod corners;
 mod floats;
-mod mumi_multi_window;
-mod mumi_reopen;
+mod charsiu_multi_window;
+mod charsiu_reopen;
 mod movable;
 mod pane_drag;
 mod pane_size;
 mod titlebar;
-use mumi_multi_window::LaunchPostAction;
+use charsiu_multi_window::LaunchPostAction;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -1019,7 +1019,7 @@ impl AppWindow {
                 let Ok((core, window_id)) = this.update(cx, |this, _| (this.core.clone(), this.window_id)) else { break };
                 core.closed().await;
                 if !mods::is_primary(window_id) {
-                    match mumi_multi_window::wait_for_primary_reconnect(&this, &core, cx).await {
+                    match charsiu_multi_window::wait_for_primary_reconnect(&this, &core, cx).await {
                         Some(true) => {}
                         Some(false) => continue,
                         None => return,
@@ -2229,7 +2229,7 @@ impl AppWindow {
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
         let mut copy = Copy { inst, id: 0, root: None, _watch: None, error: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
-            copy.error = Some(format!("no mod folder ~/.config/mumi-app/mods/{}", copy.inst.name));
+            copy.error = Some(format!("no mod folder ~/.config/charsiu-app/mods/{}", copy.inst.name));
             return copy;
         };
         copy.id = mods::prepare_load_for(self.window_id, &copy.inst);
@@ -3706,7 +3706,7 @@ impl AppWindow {
                 return json!({ "ok": true });
             }
             tracing::warn!("unknown command {name:?}");
-            return json!({ "error": format!("unknown command {name:?}: see `mumi commands`; a mod's are <mod>.<command> and need the mod loaded") });
+            return json!({ "error": format!("unknown command {name:?}: see `charsiu commands`; a mod's are <mod>.<command> and need the mod loaded") });
         };
         if let Err(error) = crate::commands::validate_args(command, &args) {
             return json!({ "error": error });
@@ -4946,7 +4946,7 @@ impl AppWindow {
             | Request::FocusTab(_)
             | Request::FocusPane(_)
             | Request::RefreshOpenSpaces
-            | Request::SpaceClosed(_)) => self.handle_mumi_request(req, window, cx),
+            | Request::SpaceClosed(_)) => self.handle_charsiu_request(req, window, cx),
             Request::Control { cmd, reply } => {
                 let Some((cmd, reply)) = self.route_or_apply_caller_context(cmd, reply) else {
                     return;
@@ -9673,7 +9673,7 @@ export default class Probe extends View {
             cx.window_title()
         };
         assert_eq!(title(json!("acorn"), cx).as_deref(), Some("acorn"));
-        assert_eq!(title(json!(null), cx).as_deref(), Some("Mumi"));
+        assert_eq!(title(json!(null), cx).as_deref(), Some("Charsiu"));
     }
 
     include!("window/pane_size_tests.rs");
@@ -10694,5 +10694,5 @@ export default class Probe extends View { render() { return div().child("probe")
         );
     }
 
-    include!("window/mumi_tests.rs");
+    include!("window/charsiu_tests.rs");
 }
