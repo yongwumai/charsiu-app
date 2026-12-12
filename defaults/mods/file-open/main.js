@@ -342,6 +342,17 @@ function rootPrefixOf(root) {
   return cleanRoot === "/" ? "/" : `${cleanRoot}/`;
 }
 
+function letterMask(lowerStr) {
+  let mask = 0;
+  for (let i = 0; i < lowerStr.length; i++) {
+    const c = lowerStr.charCodeAt(i);
+    if (c >= 97 && c <= 122) {
+      mask |= 1 << (c - 97);
+    }
+  }
+  return mask;
+}
+
 function makeFileItem(rel, rootPrefix = "") {
   let cleanRel = String(rel ?? "");
   if (cleanRel.indexOf("\\") >= 0) {
@@ -368,6 +379,19 @@ function makeFileItem(rel, rootPrefix = "") {
   }
   const lowerRel = cleanRel.toLowerCase();
   const lowerName = slash >= 0 ? lowerRel.slice(slash + 1) : lowerRel;
+  // 预计算路径与文件名的 26 位 ASCII 字母位掩码，筛选时 O(1) 排除不可能命中的候选，防止大仓库单帧超时。
+  let relMask = 0;
+  let nameMask = 0;
+  for (let i = 0; i < lowerRel.length; i++) {
+    const c = lowerRel.charCodeAt(i);
+    if (c >= 97 && c <= 122) {
+      const bit = 1 << (c - 97);
+      relMask |= bit;
+      if (i > slash) {
+        nameMask |= bit;
+      }
+    }
+  }
   return {
     rel: cleanRel,
     absPath: rootPrefix ? `${rootPrefix}${cleanRel}` : cleanRel,
@@ -376,6 +400,8 @@ function makeFileItem(rel, rootPrefix = "") {
     lowerName,
     dir,
     depth,
+    relMask,
+    nameMask,
   };
 }
 
@@ -393,8 +419,8 @@ function isBoundary(text, idx) {
   if (idx === 0) {
     return true;
   }
-  const prev = text[idx - 1];
-  return prev === "/" || prev === "_" || prev === "-" || prev === "." || prev === " ";
+  const c = text.charCodeAt(idx - 1);
+  return c === 47 || c === 95 || c === 45 || c === 46 || c === 32;
 }
 
 // 借助 QuickJS 原生 C 实现的 indexOf 跳跃匹配子序列，避免逐字符 JS 循环触发单帧超时中断。
@@ -425,14 +451,21 @@ function subsequenceScore(token, text) {
   return Math.max(0, Math.min(80, 15 + ratio - Math.min(text.length, 160) * 0.08));
 }
 
-// 多词模糊评分：带目录查询优先完整相对路径/路径后缀/连续路径子串；纯文件名查询优先文件名匹配。
+// 多词模糊评分：先用位掩码 O(1) 剪枝，再按带目录查询（完整路径/后缀/子串）或纯文件名查询阶梯打分。
 function scoreFile(tokens, item) {
   let total = 0;
   const lowerName = item.lowerName;
   const lowerRel = item.lowerRel;
+  const relMask = item.relMask;
+  const nameMask = item.nameMask;
   for (let ti = 0; ti < tokens.length; ti++) {
-    const token = tokens[ti];
-    if (token.indexOf("/") >= 0) {
+    const spec = tokens[ti];
+    const mask = spec.mask;
+    if ((relMask & mask) !== mask) {
+      return -1;
+    }
+    const token = spec.text;
+    if (spec.hasSlash) {
       if (lowerRel === token) {
         total += 700;
         continue;
@@ -440,7 +473,7 @@ function scoreFile(tokens, item) {
       if (
         lowerRel.length > token.length &&
         lowerRel.endsWith(token) &&
-        lowerRel[lowerRel.length - token.length - 1] === "/"
+        lowerRel.charCodeAt(lowerRel.length - token.length - 1) === 47
       ) {
         total += 600 - Math.min(item.depth, 20) * 2;
         continue;
@@ -466,25 +499,27 @@ function scoreFile(tokens, item) {
       return -1;
     }
 
-    if (lowerName === token) {
-      total += 500;
-      continue;
-    }
-    if (lowerName.startsWith(token)) {
-      total += 360 - Math.min(lowerName.length, 80);
-      continue;
-    }
-    const namePos = lowerName.indexOf(token);
-    if (namePos >= 0) {
-      total += 260 - Math.min(namePos, 60) * 2 + (isBoundary(lowerName, namePos) ? 35 : 0);
-      continue;
-    }
-    // 单字符查询若未命中 indexOf 则不可能命中子序列，直接跳过子序列计算。
-    if (token.length > 1) {
-      const nameSub = subsequenceScore(token, lowerName);
-      if (nameSub >= 0) {
-        total += 160 + nameSub;
+    if ((nameMask & mask) === mask) {
+      if (lowerName === token) {
+        total += 500;
         continue;
+      }
+      if (lowerName.startsWith(token)) {
+        total += 360 - Math.min(lowerName.length, 80);
+        continue;
+      }
+      const namePos = lowerName.indexOf(token);
+      if (namePos >= 0) {
+        total += 260 - Math.min(namePos, 60) * 2 + (isBoundary(lowerName, namePos) ? 35 : 0);
+        continue;
+      }
+      // 单字符查询若未命中 indexOf 则不可能命中子序列，直接跳过子序列计算。
+      if (token.length > 1) {
+        const nameSub = subsequenceScore(token, lowerName);
+        if (nameSub >= 0) {
+          total += 160 + nameSub;
+          continue;
+        }
       }
     }
     const relPos = lowerRel.indexOf(token);
@@ -1144,7 +1179,12 @@ export default class FileOpen extends View {
     const tokens = stripOuterQuotes(raw)
       .split(/\s+/)
       .map(normalizeQueryToken)
-      .filter(Boolean);
+      .filter(Boolean)
+      .map((text) => ({
+        text,
+        mask: letterMask(text),
+        hasSlash: text.indexOf("/") >= 0,
+      }));
     const compareMatch = (a, b) => b.score - a.score || compareStrings(a.lowerName, b.lowerName);
     const top = [];
     let minScore = -Infinity;
