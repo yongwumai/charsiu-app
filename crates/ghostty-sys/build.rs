@@ -17,6 +17,18 @@ fn zig_target(target: &str) -> &'static str {
     }
 }
 
+fn supports_hard_links(dir: &std::path::Path) -> bool {
+    let pid = std::process::id();
+    let src = dir.join(format!(".hardlink-probe-src-{pid}"));
+    let dst = dir.join(format!(".hardlink-probe-dst-{pid}"));
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    let ok = std::fs::write(&src, b"").is_ok() && std::fs::hard_link(&src, &dst).is_ok();
+    let _ = std::fs::remove_file(&dst);
+    let _ = std::fs::remove_file(&src);
+    ok
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let src = manifest
@@ -32,6 +44,22 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ZIG");
 
     let zig = std::env::var("ZIG").unwrap_or_else(|_| "zig".into());
+    // Zig 0.16 的 cache 与动态库安装依赖硬链接/软链接；当 OUT_DIR 位于 exFAT 等不支持硬链接的
+    // 外置卷上时，自动把 Zig 的临时输出与缓存放到本机临时目录，再将静态库拷贝回 OUT_DIR。
+    let zig_work = if supports_hard_links(&out) {
+        out.clone()
+    } else {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in out.to_string_lossy().as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let dir = std::env::temp_dir().join(format!("merdr-ghostty-zig-{hash:016x}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let zig_out = zig_work.join("zig-out");
+    let zig_cache = zig_work.join("zig-cache");
     let status = Command::new(&zig)
         .current_dir(&src)
         // Only the static library is linked. Ghostty builds the xcframework whenever it finds
@@ -39,9 +67,9 @@ fn main() {
         .args(["build", "-Demit-lib-vt", "-Demit-xcframework=false", "-Doptimize=ReleaseFast"])
         .arg(format!("-Dtarget={}", zig_target(&std::env::var("TARGET").unwrap())))
         .arg("--prefix")
-        .arg(out.join("zig-out"))
+        .arg(&zig_out)
         .arg("--cache-dir")
-        .arg(out.join("zig-cache"))
+        .arg(&zig_cache)
         .status()
         .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.16 required): {e}"));
     assert!(status.success(), "zig build of libghostty-vt failed: {status}");
@@ -50,9 +78,9 @@ fn main() {
     let lib = out.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        std::fs::copy(out.join("zig-out/lib/ghostty-vt-static.lib"), lib.join("ghostty-vt.lib")).unwrap();
+        std::fs::copy(zig_out.join("lib/ghostty-vt-static.lib"), lib.join("ghostty-vt.lib")).unwrap();
     } else {
-        std::fs::copy(out.join("zig-out/lib/libghostty-vt.a"), lib.join("libghostty-vt.a")).unwrap();
+        std::fs::copy(zig_out.join("lib/libghostty-vt.a"), lib.join("libghostty-vt.a")).unwrap();
     }
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
