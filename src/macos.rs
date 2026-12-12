@@ -188,6 +188,8 @@ mod tests {
             let (_, action) = items.iter().find(|(t, _)| t == title).unwrap();
             keymap.bindings_for_action(action.as_ref()).next().map(|b| b.keystrokes()[0].unparse(gpui::OperatingSystem::Mac))
         };
+        assert_eq!(key("New Window").as_deref(), Some("cmd-n"));
+        assert_eq!(key("New Space").as_deref(), Some("cmd-shift-n"));
         assert_eq!(key("New Tab").as_deref(), Some("cmd-t"));
         assert_eq!(key("Split Right").as_deref(), Some("cmd-d"));
         assert_eq!(key("Settings…").as_deref(), Some("cmd-,"));
