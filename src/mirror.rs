@@ -41,7 +41,7 @@ fn empty_root() -> Node {
     Node::container("", crate::layout::Axis::Row, vec![])
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct View {
     active: Option<String>,
     spaces: BTreeMap<String, Option<String>>,
@@ -50,7 +50,7 @@ pub struct View {
     attention: BTreeMap<String, Seen>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct TabView {
     focused: Option<String>,
     before: Vec<String>,
@@ -58,7 +58,7 @@ struct TabView {
     settled: Option<u64>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Seen {
     word: Option<String>,
     seen: bool,
@@ -148,6 +148,15 @@ impl Document {
 }
 
 impl View {
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    pub fn with_active(mut self, space: String) -> Self {
+        self.active = Some(space);
+        self
+    }
+
     pub fn capture(model: &Model) -> Self {
         Self {
             active: model.active.clone(),

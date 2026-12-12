@@ -13,14 +13,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn socket() -> PathBuf {
-    mods::app_dir().join("herdr-app.sock")
+    mods::app_dir().join("merdr.sock")
 }
 
-/// Serves the socket for this window. A live socket means another window owns this home.
-pub fn listen(tx: async_channel::Sender<Request>) {
+/// Serves the control socket for this process, dynamically routing each request
+/// to either `--window <id>` or the currently active OS window.
+pub fn listen() {
     let path = socket();
     if UnixStream::connect(&path).is_ok() {
-        tracing::warn!("another Herdr is serving {}; `herdr-app do` goes there", path.display());
+        tracing::warn!("another Merdr is serving {}; `merdr do` goes there", path.display());
         return;
     }
     let _ = std::fs::remove_file(&path);
@@ -30,27 +31,56 @@ pub fn listen(tx: async_channel::Sender<Request>) {
     };
     let _ = std::thread::Builder::new().name("herdr-app-control".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
-            let tx = tx.clone();
-            std::thread::spawn(move || serve(stream, tx));
+            std::thread::spawn(move || serve(stream));
         }
     });
 }
 
-fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
+fn serve(stream: UnixStream) {
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).is_err() {
         return;
     }
     let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(cmd) if cmd.get("windows").is_some() => list_windows(),
         Ok(cmd) => {
-            let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-            let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
-            reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))
+            let target = match cmd.get("window").and_then(Value::as_u64) {
+                Some(id) => mods::window_sender(id).ok_or_else(|| json!({ "error": format!("no window {id}") })),
+                None => mods::active_sender().ok_or_else(|| json!({ "error": "no Herdr window is open" })),
+            };
+            match target {
+                Ok(tx) => {
+                    let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
+                    reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))
+                }
+                Err(error) => error,
+            }
         }
         Err(e) => json!({ "error": format!("bad request: {e}") }),
     };
     let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
+}
+
+fn list_windows() -> Value {
+    let mut out = Vec::new();
+    for (id, slot, active) in mods::window_list() {
+        let mut entry = json!({ "id": id, "slot": slot, "active": active });
+        if let Some(tx) = mods::window_sender(id) {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let _ = tx.send_blocking(Request::Control { cmd: json!({ "window_summary": true }), reply: reply_tx });
+            if let Ok(Value::Object(extra)) = reply_rx.recv_timeout(Duration::from_secs(2))
+                && let Some(obj) = entry.as_object_mut()
+            {
+                for (k, v) in extra {
+                    obj.insert(k, v);
+                }
+            }
+        }
+        out.push(entry);
+    }
+    json!({ "windows": out })
 }
 
 /// One Herdr per home: a second launch brings the running window to the
@@ -69,42 +99,66 @@ fn raise_running_at(path: &std::path::Path) -> bool {
     true
 }
 
+/// Parses CLI arguments into the control socket JSON payload plus the subcommand verb.
+fn parse_client_request(args: &[String]) -> Result<(Value, &str), String> {
+    let (target_window, rest) = if args.first().map(String::as_str) == Some("--window") {
+        let Some(raw) = args.get(1) else {
+            return Err("--window needs a numeric window id".into());
+        };
+        let Ok(id) = raw.parse::<u64>() else {
+            return Err(format!("invalid window id {raw:?}; expected a positive integer"));
+        };
+        (Some(id), &args[2..])
+    } else {
+        (None, args)
+    };
+    let mut cmd = match rest {
+        [verb] if verb == "windows" => json!({ "windows": true }),
+        [verb, tail @ ..] if verb == "shot" && tail.len() <= 1 => {
+            let path = PathBuf::from(tail.first().map(String::as_str).unwrap_or("herdr-shot.png"));
+            let path = std::path::absolute(path).map_err(|e| format!("cannot resolve screenshot path: {e}"))?;
+            if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
+                return Err("screenshot path must end in .png".into());
+            }
+            json!({ "shot": path })
+        }
+        [verb] if verb == "status" => json!({ "status": true }),
+        [verb] if verb == "ls" => json!({ "ls": true }),
+        [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
+        [verb, command, tail @ ..] if verb == "do" => {
+            let a = parse_args(tail)?;
+            json!({ "do": command, "args": a })
+        }
+        _ => return Err("usage: merdr [--window <id>] ls | merdr windows | merdr commands | merdr [--window <id>] status | merdr [--window <id>] shot [file.png] | merdr [--window <id>] do <command> [--arg value ... | json]".into()),
+    };
+    if let Some(id) = target_window
+        && let Some(obj) = cmd.as_object_mut()
+    {
+        obj.insert("window".into(), json!(id));
+    }
+    Ok((cmd, rest[0].as_str()))
+}
+
 /// The client side; returns the process exit code.
 pub fn client(args: &[String]) -> i32 {
     if args == ["commands"] {
         println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
         return 0;
     }
-    let cmd = match args {
-        [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
-            let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("herdr-shot.png"));
-            let path = match std::path::absolute(path) {
-                Ok(path) => path,
-                Err(e) => return fail(&format!("cannot resolve screenshot path: {e}")),
-            };
-            if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
-                return fail("screenshot path must end in .png");
-            }
-            json!({ "shot": path })
-        },
-        [verb] if verb == "status" => json!({ "status": true }),
-        [verb] if verb == "ls" => json!({ "ls": true }),
-        [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
-        [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
-            Ok(a) => json!({ "do": command, "args": a }),
-            Err(e) => return fail(&e),
-        },
-        _ => return fail("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]"),
+    let (cmd, verb) = match parse_client_request(args) {
+        Ok(parsed) => parsed,
+        Err(message) => return fail(&message),
     };
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
-        Err(_) if args.first().is_some_and(|v| v == "feedback") => {
-            let body = crate::feedback::draft(&args[1], "", 0, "agent", "other");
+        Err(_) if verb == "feedback" => {
+            let message = cmd.pointer("/args/message").and_then(Value::as_str).unwrap_or("");
+            let body = crate::feedback::draft(message, "", 0, "agent", "other");
             println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
             eprintln!("Herdr must be open to review and send this feedback. Nothing was sent; core version and layout will reflect the open window.");
             return 1;
         }
-        Err(e) => return fail(&format!("no Herdr window at {}: {e}", socket().display())),
+        Err(e) => return fail(&format!("no Merdr window at {}: {e}", socket().display())),
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
     let mut line = String::new();
@@ -112,7 +166,7 @@ pub fn client(args: &[String]) -> i32 {
         return fail("the window hung up");
     }
     let reply: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-    if args.first().is_some_and(|v| v == "shot") {
+    if verb == "shot" {
         if let Some(error) = reply.get("error") {
             return fail(error.as_str().unwrap_or("screenshot failed"));
         }
@@ -177,7 +231,7 @@ pub fn save_shot<C: gpui::AppContext>(
 }
 
 fn fail(message: &str) -> i32 {
-    eprintln!("herdr-app: {message}");
+    eprintln!("merdr: {message}");
     2
 }
 
@@ -210,5 +264,21 @@ mod tests {
         assert!(raise_running_at(&path));
         assert_eq!(asked.join().unwrap(), json!({ "raise": true }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_request_parses_windows_and_window_target_flag() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_client_request(&s(&["windows"])).unwrap(), (json!({ "windows": true }), "windows"));
+        assert_eq!(
+            parse_client_request(&s(&["--window", "2", "status"])).unwrap(),
+            (json!({ "status": true, "window": 2 }), "status")
+        );
+        assert_eq!(
+            parse_client_request(&s(&["--window", "3", "do", "window.new", "--space", "s2"])).unwrap(),
+            (json!({ "do": "window.new", "args": { "space": "s2" }, "window": 3 }), "do")
+        );
+        assert!(parse_client_request(&s(&["--window"])).is_err());
+        assert!(parse_client_request(&s(&["--window", "abc", "status"])).is_err());
     }
 }

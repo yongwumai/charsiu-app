@@ -7,12 +7,12 @@ use herdr_shell::{Capabilities, ExecuteGrant, HostError, HostModule, HostObject,
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
 include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
@@ -61,11 +61,13 @@ pub fn note_fonts(cx: &gpui::App) {
     *FONTS.lock().unwrap() = names;
 }
 
-/// The app's home: `$HERDR_APP_HOME` (tests, experiments), else
-/// `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`, on every OS.
+/// The app's home: `$MERDR_APP_HOME` or `$HERDR_APP_HOME` (tests, experiments), else
+/// `$XDG_CONFIG_HOME/merdr-app`, else `~/.config/merdr-app`, on every OS.
 pub fn app_dir() -> PathBuf {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("HERDR_APP_HOME").unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-app"))
+    env("MERDR_APP_HOME")
+        .or_else(|| env("HERDR_APP_HOME"))
+        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("merdr-app"))
 }
 
 pub fn mods_dir() -> PathBuf {
@@ -553,11 +555,62 @@ pub enum Request {
     /// The app icon's badge (the Dock on macOS); `None` clears it.
     SetBadge(Option<String>),
     Refresh,
+    /// Another window wrote a shared layout document: pull the latest copy immediately.
+    SyncDocuments,
+    /// Global settings/theme/zoom changed in another window: refresh terminals and mods.
+    RefreshLook,
+    /// Coordinated core reconnect succeeded: switch to the fresh connection.
+    Reconnected(std::sync::Arc<crate::hc::Core>),
+    /// Another window updated the recently-closed spaces list: mirror it locally.
+    SyncRecent(Vec<crate::model::Recent>),
+    /// Brings this window to the front (e.g. selecting a space already open in it).
+    FocusWindow,
+    /// Focuses an agent terminal inside the window showing its space and raises it.
+    FocusAgent(String),
+    /// Selects a tab inside the window showing its space and raises it.
+    FocusTab(String),
+    /// Focuses a pane inside the window showing its space and raises it.
+    FocusPane(String),
+    /// Another window opened, closed or changed space: refresh `window_open` flags.
+    RefreshOpenSpaces,
+    /// A space was explicitly closed elsewhere; close a dedicated window showing it.
+    SpaceClosed(String),
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
 
-static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
+/// Process-wide registry of live AppWindows so mods, menus, and the control socket
+/// route messages to the right window without sharing a single global channel.
+struct WindowRouter {
+    next_id: u64,
+    windows: BTreeMap<u64, WindowEntry>,
+    active: Option<u64>,
+    primary: Option<u64>,
+    fallback: Option<async_channel::Sender<Request>>,
+    /// Deduplicates (terminal_address, alert_kind) notifications across windows.
+    last_alerts: HashMap<(String, u8), (u64, Instant)>,
+}
+
+struct WindowEntry {
+    tx: async_channel::Sender<Request>,
+    slot_id: String,
+    active_space: Option<String>,
+}
+
+impl Default for WindowRouter {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            windows: BTreeMap::new(),
+            active: None,
+            primary: None,
+            fallback: None,
+            last_alerts: HashMap::new(),
+        }
+    }
+}
+
+static ROUTER: LazyLock<Mutex<WindowRouter>> = LazyLock::new(|| Mutex::new(WindowRouter::default()));
 
 thread_local! {
     static FINAL_KILLS: RefCell<Option<(std::sync::Arc<crate::hc::Core>, std::time::Instant)>> = const { RefCell::new(None) };
@@ -578,11 +631,189 @@ pub fn final_cleanup(core: std::sync::Arc<crate::hc::Core>, deadline: std::time:
     body();
 }
 
-/// Navigation order set by the mod that lists agents, with stale entries removed and new agents appended.
-pub fn agent_order(available: Vec<String>) -> Vec<String> {
-    AGENT_ORDER.with(|s| {
+/// Registers an open AppWindow and returns its unique window ID.
+#[cfg(test)]
+pub fn register_window(slot_id: String, tx: async_channel::Sender<Request>) -> u64 {
+    register_window_with_space(slot_id, None, tx)
+}
+
+/// Registers an open AppWindow with its initial claimed space so concurrent
+/// startup syncs immediately see which spaces already own a window.
+pub fn register_window_with_space(slot_id: String, active_space: Option<String>, tx: async_channel::Sender<Request>) -> u64 {
+    let id = {
+        let mut router = ROUTER.lock().unwrap();
+        let id = router.next_id;
+        router.next_id += 1;
+        router.windows.insert(id, WindowEntry { tx, slot_id, active_space });
+        if router.primary.is_none() {
+            router.primary = Some(id);
+        }
+        router.active = Some(id);
+        id
+    };
+    WINDOWS.with_borrow_mut(|windows| {
+        windows.entry(id).or_default();
+    });
+    id
+}
+
+/// Registers an AppWindow using the fallback sender created by `install_policy()`
+/// (used by tests and legacy single-window constructors that pass only the receiver).
+#[cfg(test)]
+pub fn register_fallback_window(slot_id: String) -> u64 {
+    let tx = ROUTER
+        .lock()
+        .unwrap()
+        .fallback
+        .clone()
+        .unwrap_or_else(|| async_channel::unbounded().0);
+    register_window(slot_id, tx)
+}
+
+/// Unregisters a closing AppWindow, promoting primary/active ownership to a surviving window.
+pub fn unregister_window(window_id: u64) {
+    {
+        let mut router = ROUTER.lock().unwrap();
+        router.windows.remove(&window_id);
+        if router.primary == Some(window_id) {
+            router.primary = router.windows.keys().next().copied();
+        }
+        if router.active == Some(window_id) {
+            router.active = router.windows.keys().next_back().copied();
+        }
+    }
+    WINDOWS.with_borrow_mut(|windows| {
+        windows.remove(&window_id);
+    });
+    LOOKING.with_borrow_mut(|looking| {
+        looking.remove(&window_id);
+    });
+    COMMANDS.with_borrow_mut(|commands| {
+        commands.retain(|(wid, _, _, tx)| *wid != window_id && !tx.is_closed());
+    });
+    LIVE_READS.with_borrow_mut(|copies| {
+        copies.retain(|_, (wid, reads)| *wid != window_id && reads.strong_count() > 0);
+    });
+}
+
+/// Marks a registered window as the most recently active window.
+pub fn set_active_window(window_id: u64) {
+    let mut router = ROUTER.lock().unwrap();
+    if router.windows.contains_key(&window_id) {
+        router.active = Some(window_id);
+    }
+}
+
+/// Updates the space ID currently displayed by `window_id`.
+pub fn set_window_space(window_id: u64, space: Option<String>) {
+    let mut router = ROUTER.lock().unwrap();
+    if let Some(entry) = router.windows.get_mut(&window_id) {
+        entry.active_space = space;
+    }
+}
+
+/// Returns the registered window currently displaying `space` (preferring the
+/// active window when multiple windows show the same space).
+pub fn window_for_space(space: &str) -> Option<u64> {
+    let router = ROUTER.lock().unwrap();
+    if let Some(active) = router.active
+        && router.windows.get(&active).is_some_and(|e| e.active_space.as_deref() == Some(space))
+    {
+        return Some(active);
+    }
+    router
+        .windows
+        .iter()
+        .find(|(_, entry)| entry.active_space.as_deref() == Some(space))
+        .map(|(&id, _)| id)
+}
+
+/// Returns all space IDs currently claimed by open OS windows.
+pub fn open_spaces() -> HashSet<String> {
+    let router = ROUTER.lock().unwrap();
+    router.windows.values().filter_map(|e| e.active_space.clone()).collect()
+}
+
+/// Returns whether this window is the designated primary coordinator for process-wide work.
+pub fn is_primary(window_id: u64) -> bool {
+    let router = ROUTER.lock().unwrap();
+    router.primary.is_none() || router.primary == Some(window_id)
+}
+
+pub fn window_count() -> usize {
+    ROUTER.lock().unwrap().windows.len()
+}
+
+pub fn window_list() -> Vec<(u64, String, bool)> {
+    let router = ROUTER.lock().unwrap();
+    let active = router.active.filter(|id| router.windows.contains_key(id)).or_else(|| router.windows.keys().next().copied());
+    router.windows.iter().map(|(&id, entry)| (id, entry.slot_id.clone(), active == Some(id))).collect()
+}
+
+pub fn active_window_id() -> Option<u64> {
+    let router = ROUTER.lock().unwrap();
+    router.active.filter(|id| router.windows.contains_key(id)).or_else(|| router.windows.keys().next().copied())
+}
+
+pub fn window_sender(window_id: u64) -> Option<async_channel::Sender<Request>> {
+    ROUTER.lock().unwrap().windows.get(&window_id).map(|entry| entry.tx.clone())
+}
+
+pub fn active_sender() -> Option<async_channel::Sender<Request>> {
+    let router = ROUTER.lock().unwrap();
+    router
+        .active
+        .and_then(|id| router.windows.get(&id))
+        .or_else(|| router.windows.values().next())
+        .map(|entry| entry.tx.clone())
+        .or_else(|| router.fallback.clone())
+}
+
+/// Claims process-wide alert delivery (sound/toast) for one agent turn so N open
+/// windows do not ring or toast N times for the same state transition.
+pub fn claim_alert(addr: &str, kind: u8, turn: u64) -> bool {
+    let mut router = ROUTER.lock().unwrap();
+    let now = Instant::now();
+    // Prune stale dedup records for long-running sessions.
+    if router.last_alerts.len() > 512 {
+        router.last_alerts.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(300));
+    }
+    let key = (addr.to_owned(), kind);
+    if let Some(&(prev_turn, prev_at)) = router.last_alerts.get(&key) {
+        let duplicate = if turn > 0 && prev_turn > 0 {
+            prev_turn == turn
+        } else {
+            now.duration_since(prev_at) < Duration::from_secs(2)
+        };
+        if duplicate {
+            return false;
+        }
+    }
+    router.last_alerts.insert(key, (turn, now));
+    true
+}
+
+/// Records which terminal addresses are currently visible in an active window.
+pub fn set_looking(window_id: u64, addresses: HashSet<String>) {
+    LOOKING.with_borrow_mut(|looking| {
+        if addresses.is_empty() {
+            looking.remove(&window_id);
+        } else {
+            looking.insert(window_id, addresses);
+        }
+    });
+}
+
+/// Returns whether any active window in this process is currently displaying `addr`.
+pub fn is_looking_anywhere(addr: &str) -> bool {
+    LOOKING.with_borrow(|looking| looking.values().any(|set| set.contains(addr)))
+}
+
+/// Navigation order set by the mod that lists agents in `window_id`, with stale entries removed and new agents appended.
+pub fn agent_order_for(window_id: u64, available: Vec<String>) -> Vec<String> {
+    with_window_ref(window_id, |state| {
         let mut order = Vec::new();
-        for addr in s.borrow().iter().chain(available.iter()) {
+        for addr in state.agent_order.iter().chain(available.iter()) {
             if available.contains(addr) && !order.contains(addr) {
                 order.push(addr.clone());
             }
@@ -591,14 +822,20 @@ pub fn agent_order(available: Vec<String>) -> Vec<String> {
     })
 }
 
+/// Navigation order for the default slot (used by unit tests).
+#[cfg(test)]
+pub fn agent_order(available: Vec<String>) -> Vec<String> {
+    agent_order_for(0, available)
+}
+
 pub fn shared(key: &str) -> Option<Value> {
     with_shared(|s| s.values.get(key).cloned())
 }
 
-/// Sets a value every mod can read (persisted in shared.json); mods re-render.
+/// Sets a value every mod can read (persisted in shared.json); mods re-render in every window.
 pub fn set_shared(key: String, value: Value) {
     if with_shared(|s| s.set(key, value)) {
-        request(Request::Refresh);
+        broadcast(|| Request::Refresh);
     }
 }
 
@@ -691,32 +928,91 @@ fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread
     (tx, worker)
 }
 
-pub fn request_sender() -> Option<async_channel::Sender<Request>> {
-    REQUESTS.get().cloned()
-}
-
-pub fn request(r: Request) {
-    if let Some(tx) = REQUESTS.get() {
+pub fn request_window(window_id: u64, r: Request) {
+    let tx = {
+        let router = ROUTER.lock().unwrap();
+        router
+            .windows
+            .get(&window_id)
+            .map(|entry| entry.tx.clone())
+            .or_else(|| (window_id == 0).then(|| router.fallback.clone()).flatten())
+    };
+    if let Some(tx) = tx {
         let _ = tx.try_send(r);
     }
 }
 
+pub fn request(r: Request) {
+    if let Some(tx) = active_sender() {
+        let _ = tx.try_send(r);
+    }
+}
+
+pub fn broadcast(make: impl Fn() -> Request) {
+    let senders: Vec<async_channel::Sender<Request>> = {
+        let router = ROUTER.lock().unwrap();
+        if router.windows.is_empty() {
+            router.fallback.iter().cloned().collect()
+        } else {
+            router.windows.values().map(|entry| entry.tx.clone()).collect()
+        }
+    };
+    for tx in senders {
+        let _ = tx.try_send(make());
+    }
+}
+
+pub fn broadcast_others(except: u64, make: impl Fn() -> Request) {
+    let senders: Vec<async_channel::Sender<Request>> = {
+        let router = ROUTER.lock().unwrap();
+        router
+            .windows
+            .iter()
+            .filter(|&(&id, _)| id != except)
+            .map(|(_, entry)| entry.tx.clone())
+            .collect()
+    };
+    for tx in senders {
+        let _ = tx.try_send(make());
+    }
+}
+
+#[derive(Default)]
+struct WindowState {
+    snapshot: Snapshot,
+    revisions: HashMap<&'static str, u64>,
+    pane_views: HashMap<String, gpui::WeakEntity<crate::terminal::TerminalView>>,
+    agent_order: Vec<String>,
+    shown_copies: HashSet<u64>,
+}
+
 thread_local! {
-    /// Snapshots the window publishes; mods read them synchronously and
-    /// re-render when they change.
-    static SNAPSHOT: RefCell<Snapshot> = RefCell::new(Snapshot::default());
-    static PANE_VIEWS: RefCell<HashMap<String, gpui::WeakEntity<crate::terminal::TerminalView>>> = RefCell::new(HashMap::new());
-    static AGENT_ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Per-window snapshots, revisions, pane handles and visibility state.
+    /// Window ID 0 is reserved for check mode and legacy single-window unit tests.
+    static WINDOWS: RefCell<HashMap<u64, WindowState>> = RefCell::new(HashMap::new());
+    /// Active windows' currently visible terminal addresses, for cross-window alert suppression.
+    static LOOKING: RefCell<HashMap<u64, HashSet<String>>> = RefCell::new(HashMap::new());
     static SHARED: RefCell<Option<SharedStore>> = const { RefCell::new(None) };
-    /// Where key commands for each loaded copy go: (copy, mod, sender).
-    static COMMANDS: RefCell<Vec<(u64, String, async_channel::Sender<String>)>> = const { RefCell::new(Vec::new()) };
-    /// The copies on screen: only they get commands (a hidden copy kept alive must
-    /// not act on the person's keys).
-    static SHOWN_COPIES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
-    static LIVE_READS: RefCell<HashMap<u64, Weak<RefCell<LiveReads>>>> = RefCell::new(HashMap::new());
-    static REVISIONS: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
+    /// Where key commands for each loaded copy go: (window_id, copy, mod, sender).
+    static COMMANDS: RefCell<Vec<(u64, u64, String, async_channel::Sender<String>)>> = const { RefCell::new(Vec::new()) };
+    /// Tracks which window and read-set each mod copy belongs to.
+    static LIVE_READS: RefCell<HashMap<u64, (u64, Weak<RefCell<LiveReads>>)>> = RefCell::new(HashMap::new());
     static COPY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn with_window_mut<R>(window_id: u64, f: impl FnOnce(&mut WindowState) -> R) -> R {
+    WINDOWS.with_borrow_mut(|windows| f(windows.entry(window_id).or_default()))
+}
+
+fn with_window_ref<R>(window_id: u64, f: impl FnOnce(&WindowState) -> R) -> R {
+    WINDOWS.with_borrow(|windows| {
+        if let Some(state) = windows.get(&window_id) {
+            f(state)
+        } else {
+            f(&WindowState::default())
+        }
+    })
 }
 
 pub struct Snapshot {
@@ -724,6 +1020,7 @@ pub struct Snapshot {
     pub layout_options: Value,
     unavailable_layout_options: Value,
     pub spaces: Value,
+    pub recent_spaces: Value,
     pub machines: Value,
     pub agents: Value,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
@@ -740,101 +1037,106 @@ pub struct Snapshot {
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), recent_spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
     }
 }
 
-/// Replaces one part of the snapshot; returns whether it changed.
-fn publish(key: &'static str, set: impl FnOnce(&mut Snapshot) -> (Value, Value)) -> bool {
-    publish_changed(key, |snapshot| {
+/// Replaces one part of a window's snapshot; returns whether it changed.
+fn publish(window_id: u64, key: &'static str, set: impl FnOnce(&mut Snapshot) -> (Value, Value)) -> bool {
+    publish_changed(window_id, key, |snapshot| {
         let (old, new) = set(snapshot);
         old != new
     })
 }
 
-fn publish_changed(key: &'static str, set: impl FnOnce(&mut Snapshot) -> bool) -> bool {
-    let changed = SNAPSHOT.with(|s| set(&mut s.borrow_mut()));
-    if changed {
-        REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
-    }
-    changed
+fn publish_changed(window_id: u64, key: &'static str, set: impl FnOnce(&mut Snapshot) -> bool) -> bool {
+    with_window_mut(window_id, |state| {
+        let changed = set(&mut state.snapshot);
+        if changed {
+            *state.revisions.entry(key).or_default() += 1;
+        }
+        changed
+    })
 }
 
-pub fn publish_layout(layout: &Node) -> bool {
+pub fn publish_layout_for(window_id: u64, layout: &Node) -> bool {
     let v = serde_json::to_value(layout).unwrap_or(Value::Null);
     fn keys(layout: &Value) -> impl Iterator<Item = &String> {
         layout.get("options").and_then(Value::as_object).into_iter().flat_map(|options| options.keys())
     }
-    publish_changed("layout", |snapshot| {
+    publish_changed(window_id, "layout", |snapshot| {
         let old = std::mem::replace(&mut snapshot.layout, v);
         // Object equality ignores the order that Settings shows.
         old != snapshot.layout || keys(&old).ne(keys(&snapshot.layout))
     })
 }
-pub fn publish_layout_options(v: Value) -> bool {
-    publish("layoutOptions", |s| (std::mem::replace(&mut s.layout_options, v.clone()), v))
+pub fn publish_layout_options_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "layoutOptions", |s| (std::mem::replace(&mut s.layout_options, v.clone()), v))
 }
-pub fn publish_unavailable_layout_options(v: Value) -> bool {
-    publish("unavailableLayoutOptions", |s| (std::mem::replace(&mut s.unavailable_layout_options, v.clone()), v))
+pub fn publish_unavailable_layout_options_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "unavailableLayoutOptions", |s| (std::mem::replace(&mut s.unavailable_layout_options, v.clone()), v))
 }
-pub fn publish_machines(v: Value) -> bool {
-    publish("machines", |s| (std::mem::replace(&mut s.machines, v.clone()), v))
+pub fn publish_machines_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "machines", |s| (std::mem::replace(&mut s.machines, v.clone()), v))
 }
-pub fn publish_spaces(v: Value) -> bool {
-    publish("spaces", |s| (std::mem::replace(&mut s.spaces, v.clone()), v))
+pub fn publish_spaces_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "spaces", |s| (std::mem::replace(&mut s.spaces, v.clone()), v))
 }
-pub fn publish_agents(v: Value) -> bool {
-    publish("agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
+pub fn publish_recent_spaces_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "recentSpaces", |s| (std::mem::replace(&mut s.recent_spaces, v.clone()), v))
 }
-pub fn panes_scrolled() {
-    REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+pub fn publish_agents_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
 }
-
-pub fn track_pane_view(pane: String, view: &gpui::Entity<crate::terminal::TerminalView>) {
-    PANE_VIEWS.with_borrow_mut(|views| { views.insert(pane, view.downgrade()); });
-}
-
-pub fn untrack_pane_view(pane: &str) {
-    PANE_VIEWS.with_borrow_mut(|views| { views.remove(pane); });
+pub fn panes_scrolled_for(window_id: u64) {
+    with_window_mut(window_id, |state| {
+        *state.revisions.entry("panes").or_default() += 1;
+    });
 }
 
-pub fn publish_program_backgrounds(backgrounds: HashMap<String, crate::vt::Rgb>) -> bool {
-    let changed = SNAPSHOT.with_borrow_mut(|s| {
-        if s.program_backgrounds == backgrounds {
+pub fn track_pane_view_for(window_id: u64, pane: String, view: &gpui::Entity<crate::terminal::TerminalView>) {
+    with_window_mut(window_id, |state| {
+        state.pane_views.insert(pane, view.downgrade());
+    });
+}
+
+pub fn untrack_pane_view_for(window_id: u64, pane: &str) {
+    with_window_mut(window_id, |state| {
+        state.pane_views.remove(pane);
+    });
+}
+
+pub fn publish_program_backgrounds_for(window_id: u64, backgrounds: HashMap<String, crate::vt::Rgb>) -> bool {
+    with_window_mut(window_id, |state| {
+        if state.snapshot.program_backgrounds == backgrounds {
             return false;
         }
-        s.program_backgrounds = backgrounds;
+        state.snapshot.program_backgrounds = backgrounds;
+        *state.revisions.entry("panes").or_default() += 1;
         true
-    });
-    if changed {
-        REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
-    }
-    changed
+    })
 }
 
-pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>) -> bool {
-    let changed = SNAPSHOT.with_borrow_mut(|s| {
-        if s.program_backgrounds.get(pane).copied() == color {
+pub fn publish_pane_program_background_for(window_id: u64, pane: &str, color: Option<crate::vt::Rgb>) -> bool {
+    with_window_mut(window_id, |state| {
+        if state.snapshot.program_backgrounds.get(pane).copied() == color {
             return false;
         }
         if let Some(color) = color {
-            s.program_backgrounds.insert(pane.to_owned(), color);
+            state.snapshot.program_backgrounds.insert(pane.to_owned(), color);
         } else {
-            s.program_backgrounds.remove(pane);
+            state.snapshot.program_backgrounds.remove(pane);
         }
+        *state.revisions.entry("panes").or_default() += 1;
         true
-    });
-    if changed {
-        REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
-    }
-    changed
+    })
 }
 
-pub fn publish_panes(v: Value) -> bool {
-    publish("panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
+pub fn publish_panes_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
 }
-pub fn publish_terminals(mut v: Value) -> bool {
-    publish("terminals", |s| {
+pub fn publish_terminals_for(window_id: u64, mut v: Value) -> bool {
+    publish(window_id, "terminals", |s| {
         let selections: HashMap<_, _> = s.terminals.as_array().into_iter().flatten()
             .filter_map(|t| Some((t["address"].as_str()?, t["selection"].clone()))).collect();
         for terminal in v.as_array_mut().into_iter().flatten() {
@@ -844,8 +1146,8 @@ pub fn publish_terminals(mut v: Value) -> bool {
     })
 }
 /// Only selection changes refresh readers; output and cursor motion do not.
-pub fn publish_selection(address: &str, selection: Value) -> bool {
-    publish("terminals", |s| {
+pub fn publish_selection_for(window_id: u64, address: &str, selection: Value) -> bool {
+    publish(window_id, "terminals", |s| {
         let old = s.terminals.clone();
         if let Some(terminal) = s.terminals.as_array_mut().and_then(|list| list.iter_mut().find(|t| t["address"] == address)) {
             terminal["selection"] = selection.clone();
@@ -854,8 +1156,8 @@ pub fn publish_selection(address: &str, selection: Value) -> bool {
     })
 }
 
-pub fn publish_focused_selection(selection: Value) -> bool {
-    publish("focused", |s| {
+pub fn publish_focused_selection_for(window_id: u64, selection: Value) -> bool {
+    publish(window_id, "focused", |s| {
         let old = s.focused.clone();
         if s.focused.is_object() {
             s.focused["selection"] = selection;
@@ -865,27 +1167,44 @@ pub fn publish_focused_selection(selection: Value) -> bool {
 }
 
 pub fn terminal_address(word: &str, source: &str) -> Option<String> {
-    SNAPSHOT.with(|s| {
-        let s = s.borrow();
-        let live = s.terminals.as_array()?;
-        crate::links::terminal_address(word, source, live.iter().filter_map(|t| t["address"].as_str()))
+    let target = active_window_id().unwrap_or(0);
+    WINDOWS.with_borrow(|windows| {
+        let from_state = |state: &WindowState| {
+            let live = state.snapshot.terminals.as_array()?;
+            crate::links::terminal_address(word, source, live.iter().filter_map(|t| t["address"].as_str()))
+        };
+        windows
+            .get(&target)
+            .and_then(from_state)
+            .or_else(|| windows.values().find_map(from_state))
     })
 }
 
-pub fn publish_floats(v: Value) -> bool {
-    publish("floats", |s| (std::mem::replace(&mut s.floats, v.clone()), v))
+pub fn publish_floats_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "floats", |s| (std::mem::replace(&mut s.floats, v.clone()), v))
 }
-pub fn publish_window(v: Value) -> bool {
-    publish("window", |s| (std::mem::replace(&mut s.window, v.clone()), v))
+pub fn publish_window_for(window_id: u64, v: Value) -> bool {
+    publish(window_id, "window", |s| (std::mem::replace(&mut s.window, v.clone()), v))
 }
-pub fn publish_focused(mut v: Value) -> bool {
-    publish("focused", |s| {
+pub fn publish_focused_for(window_id: u64, mut v: Value) -> bool {
+    publish(window_id, "focused", |s| {
         if v.is_object() {
             v["selection"] = s.focused["selection"].clone();
         }
         (std::mem::replace(&mut s.focused, v.clone()), v)
     })
 }
+
+#[cfg(test)]
+pub fn publish_agents(v: Value) -> bool { publish_agents_for(0, v) }
+#[cfg(test)]
+pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>) -> bool { publish_pane_program_background_for(0, pane, color) }
+#[cfg(test)]
+pub fn publish_panes(v: Value) -> bool { publish_panes_for(0, v) }
+#[cfg(test)]
+pub fn publish_terminals(v: Value) -> bool { publish_terminals_for(0, v) }
+#[cfg(test)]
+pub fn publish_selection(address: &str, selection: Value) -> bool { publish_selection_for(0, address, selection) }
 
 #[derive(Default)]
 struct LiveReads(HashMap<&'static str, u64>);
@@ -906,53 +1225,48 @@ impl LiveReads {
     }
 }
 
-fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
-    REVISIONS.with_borrow(|r| reads.borrow_mut().record(key, r));
-    SNAPSHOT.with(|s| {
-        let snapshot = s.borrow();
+fn read(window_id: u64, reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
+    with_window_ref(window_id, |state| {
+        reads.borrow_mut().record(key, &state.revisions);
         if key != "panes" {
-            return to_host(f(&snapshot));
+            return to_host(f(&state.snapshot));
         }
         // Output and resizing change these numbers without invalidating mods.
-        let mut panes = snapshot.panes.clone();
+        let mut panes = state.snapshot.panes.clone();
         for pane in panes.as_array_mut().into_iter().flatten() {
             let id = pane["pane"].as_str().unwrap_or_default();
-            let background = snapshot.program_backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
+            let background = state.snapshot.program_backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
             pane["program_background"] = json!(background);
         }
         herdr_shell::with_current_app(|cx| {
-            PANE_VIEWS.with_borrow(|views| {
-                for pane in panes.as_array_mut().into_iter().flatten() {
-                    let id = pane["pane"].as_str().unwrap_or_default();
-                    let view = views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
-                        .or_else(|| views.get(id).and_then(|v| v.upgrade()));
-                    if let Some(view) = view {
-                        pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
-                    }
+            for pane in panes.as_array_mut().into_iter().flatten() {
+                let id = pane["pane"].as_str().unwrap_or_default();
+                let view = state.pane_views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
+                    .or_else(|| state.pane_views.get(id).and_then(|v| v.upgrade()));
+                if let Some(view) = view {
+                    pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
                 }
-            });
+            }
         });
         to_host(&panes)
     })
 }
 
-fn terminal_rows(args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
+fn terminal_rows(window_id: u64, args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
     let terminal = args.string(0)?;
     let from = u64::try_from(args.integer(1)?).map_err(|_| HostError::new("from must be nonnegative"))?;
     let count = u64::try_from(args.integer(2)?).map_err(|_| HostError::new("count must be nonnegative"))?;
     let rows = herdr_shell::with_current(|window, cx| {
-        SNAPSHOT.with_borrow(|snapshot| {
-            let own_pane = snapshot.panes.as_array().into_iter().flatten()
+        with_window_ref(window_id, |state| {
+            let own_pane = state.snapshot.panes.as_array().into_iter().flatten()
                 .find(|p| p["terminal"].as_str() == Some(terminal)).and_then(|p| p["pane"].as_str());
-            PANE_VIEWS.with_borrow(|views| {
-                views.iter().filter_map(|(pane, view)| {
-                    let view = view.upgrade()?;
-                    let view = view.read(cx);
-                    (view.address == terminal).then_some((pane, view))
-                }).max_by_key(|(pane, view)| {
-                    (view.owns_keyboard_focus(window, cx), view.on_screen_this_frame(), own_pane == Some(pane.as_str()))
-                }).map(|(_, view)| view.text_rows(from, count))
-            })
+            state.pane_views.iter().filter_map(|(pane, view)| {
+                let view = view.upgrade()?;
+                let view = view.read(cx);
+                (view.address == terminal).then_some((pane, view))
+            }).max_by_key(|(pane, view)| {
+                (view.owns_keyboard_focus(window, cx), view.on_screen_this_frame(), own_pane == Some(pane.as_str()))
+            }).map(|(_, view)| view.text_rows(from, count))
         })
     }).flatten();
 
@@ -970,28 +1284,28 @@ fn terminal_rows(args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
     ]))
 }
 
-fn reader(reads: Rc<RefCell<LiveReads>>, key: &'static str, f: fn(&Snapshot) -> &Value) -> impl Fn(&herdr_shell::HostArguments) -> herdr_shell::HostResult {
-    move |_| Ok(read(&reads, key, f))
+fn reader(window_id: u64, reads: Rc<RefCell<LiveReads>>, key: &'static str, f: fn(&Snapshot) -> &Value) -> impl Fn(&herdr_shell::HostArguments) -> herdr_shell::HostResult {
+    move |_| Ok(read(window_id, &reads, key, f))
 }
 
 /// Reads in callbacks and child views count too: keep their dependencies until the copy unloads.
 pub fn snapshot_changed(copy: u64) -> bool {
     LIVE_READS.with_borrow(|copies| {
-        copies.get(&copy).and_then(Weak::upgrade).is_some_and(|reads| {
-            REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r))
+        copies.get(&copy).and_then(|(wid, reads)| Some((*wid, reads.upgrade()?))).is_some_and(|(wid, reads)| {
+            with_window_ref(wid, |state| reads.borrow_mut().changed(&state.revisions))
         })
     })
 }
 
-/// Delivers `command` to every shown copy of `mod`. Returns whether any listens.
-pub fn send_command(name: &str, command: &str) -> bool {
-    let shown = SHOWN_COPIES.with(|s| s.borrow().clone());
+/// Delivers `command` to every shown copy of `mod` in `window_id`. Returns whether any listens.
+pub fn send_command_for(window_id: u64, name: &str, command: &str) -> bool {
+    let shown = with_window_ref(window_id, |state| state.shown_copies.clone());
     COMMANDS.with(|c| {
         let mut c = c.borrow_mut();
-        c.retain(|(_, _, tx)| !tx.is_closed());
+        c.retain(|(_, _, _, tx)| !tx.is_closed());
         let mut any = false;
-        for (copy, p, tx) in c.iter() {
-            if p == name && shown.contains(copy) {
+        for (wid, copy, p, tx) in c.iter() {
+            if *wid == window_id && p == name && shown.contains(copy) {
                 any |= tx.try_send(command.to_owned()).is_ok();
             }
         }
@@ -999,22 +1313,38 @@ pub fn send_command(name: &str, command: &str) -> bool {
     })
 }
 
-/// Delivers `command` to one shown copy (the block given the keyboard, not
+/// Delivers `command` to the active window's shown copies of `mod` (falls back to slot 0 in tests).
+#[cfg(test)]
+pub fn send_command(name: &str, command: &str) -> bool {
+    send_command_for(active_window_id().unwrap_or(0), name, command)
+}
+
+/// Delivers `command` to one shown copy in `window_id` (the block given the keyboard, not
 /// every copy of its mod).
-pub fn send_command_to(copy: u64, command: &str) -> bool {
-    if !SHOWN_COPIES.with(|s| s.borrow().contains(&copy)) {
+pub fn send_command_to_for(window_id: u64, copy: u64, command: &str) -> bool {
+    if !with_window_ref(window_id, |state| state.shown_copies.contains(&copy)) {
         return false;
     }
     COMMANDS.with(|c| {
         let mut c = c.borrow_mut();
-        c.retain(|(_, _, tx)| !tx.is_closed());
-        c.iter().any(|(id, _, tx)| *id == copy && tx.try_send(command.to_owned()).is_ok())
+        c.retain(|(_, _, _, tx)| !tx.is_closed());
+        c.iter().any(|(wid, id, _, tx)| *wid == window_id && *id == copy && tx.try_send(command.to_owned()).is_ok())
     })
 }
 
-/// The copies on screen now (`prepare_load` numbers them).
-pub fn set_shown_copies(copies: std::collections::HashSet<u64>) {
-    SHOWN_COPIES.with(|s| *s.borrow_mut() = copies);
+#[cfg(test)]
+pub fn send_command_to(copy: u64, command: &str) -> bool {
+    send_command_to_for(active_window_id().unwrap_or(0), copy, command)
+}
+
+/// The copies on screen now in `window_id` (`prepare_load_for` numbers them).
+pub fn set_shown_copies_for(window_id: u64, copies: HashSet<u64>) {
+    with_window_mut(window_id, |state| state.shown_copies = copies);
+}
+
+#[cfg(test)]
+pub fn set_shown_copies(copies: HashSet<u64>) {
+    set_shown_copies_for(active_window_id().unwrap_or(0), copies);
 }
 
 pub fn new_overlay_id() -> String {
@@ -1350,11 +1680,11 @@ fn settings_frame_declarations() -> String {
     format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
 }
 
-fn module(inst: Instance, copy: u64) -> HostModule {
+fn module(window_id: u64, inst: Instance, copy: u64) -> HostModule {
     let reads = Rc::new(RefCell::new(LiveReads::default()));
     LIVE_READS.with_borrow_mut(|copies| {
-        copies.retain(|_, reads| reads.strong_count() > 0);
-        copies.insert(copy, Rc::downgrade(&reads));
+        copies.retain(|_, (_, reads)| reads.strong_count() > 0);
+        copies.insert(copy, (window_id, Rc::downgrade(&reads)));
     });
     let props = inst.props.clone();
     let feedback_frame = inst.name == "frame-feedback";
@@ -1363,8 +1693,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with_borrow_mut(|commands| {
-        commands.retain(|(_, _, tx)| !tx.is_closed());
-        commands.push((copy, inst.name.clone(), cmd_tx));
+        commands.retain(|(_, _, _, tx)| !tx.is_closed());
+        commands.push((window_id, copy, inst.name.clone(), cmd_tx));
     });
     let module = HostModule::new("herdr")
         .async_function("exec", |a| {
@@ -1502,7 +1832,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             crate::sound::play(a.string(0)?);
             Ok(HostValue::Null)
         })
-        .function("run", |a| {
+        .function("run", move |a| {
             let name = a.string(0)?.to_owned();
             let args = a.get(1).map(from_host).unwrap_or(Value::Null);
             if let Some(command) = crate::commands::find(&name) {
@@ -1514,39 +1844,40 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                     tracing::warn!("final terminal.kill: {error:#}");
                 }
             } else {
-                request(Request::Run { name, args });
+                request_window(window_id, Request::Run { name, args });
             }
             Ok(HostValue::Null)
         })
-        .function("spaces", reader(reads.clone(), "spaces", |s| &s.spaces))
-        .function("machines", reader(reads.clone(), "machines", |s| &s.machines))
-        .function("agents", reader(reads.clone(), "agents", |s| &s.agents))
-        .function("panes", reader(reads.clone(), "panes", |s| &s.panes))
-        .function("setAgentOrder", |a| {
-            AGENT_ORDER.with(|s| *s.borrow_mut() = strings(a.get(0)));
+        .function("spaces", reader(window_id, reads.clone(), "spaces", |s| &s.spaces))
+        .function("recentSpaces", reader(window_id, reads.clone(), "recentSpaces", |s| &s.recent_spaces))
+        .function("machines", reader(window_id, reads.clone(), "machines", |s| &s.machines))
+        .function("agents", reader(window_id, reads.clone(), "agents", |s| &s.agents))
+        .function("panes", reader(window_id, reads.clone(), "panes", |s| &s.panes))
+        .function("setAgentOrder", move |a| {
+            with_window_mut(window_id, |state| state.agent_order = strings(a.get(0)));
             Ok(HostValue::Null)
         })
-        .function("setWindowTitle", |a| {
+        .function("setWindowTitle", move |a| {
             let title = match a.get(0) {
                 Some(v) if !v.is_null() => Some(a.string(0)?.to_owned()),
                 _ => None,
             };
-            request(Request::SetWindowTitle(title));
+            request_window(window_id, Request::SetWindowTitle(title));
             Ok(HostValue::Null)
         })
-        .function("setBadge", |a| {
+        .function("setBadge", move |a| {
             let text = match a.get(0) {
                 Some(v) if !v.is_null() => Some(a.string(0)?.to_owned()),
                 _ => None,
             };
-            request(Request::SetBadge(text));
+            request_window(window_id, Request::SetBadge(text));
             Ok(HostValue::Null)
         })
-        .function("terminals", reader(reads.clone(), "terminals", |s| &s.terminals))
-        .function("terminalRows", terminal_rows)
-        .function("focused", reader(reads.clone(), "focused", |s| &s.focused))
-        .function("layout", reader(reads.clone(), "layout", |s| &s.layout))
-        .function("layoutOptions", reader(reads.clone(), "layoutOptions", |s| &s.layout_options))
+        .function("terminals", reader(window_id, reads.clone(), "terminals", |s| &s.terminals))
+        .function("terminalRows", move |a| terminal_rows(window_id, a))
+        .function("focused", reader(window_id, reads.clone(), "focused", |s| &s.focused))
+        .function("layout", reader(window_id, reads.clone(), "layout", |s| &s.layout))
+        .function("layoutOptions", reader(window_id, reads.clone(), "layoutOptions", |s| &s.layout_options))
         .function("layouts", |_| Ok(to_host(&json!(crate::window::layout_names()))))
         .function("commands", |_| {
             let list: Vec<Value> = crate::commands::COMMANDS
@@ -1558,14 +1889,14 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 .collect();
             Ok(to_host(&Value::Array(list)))
         })
-        .function("window", reader(reads.clone(), "window", |s| &s.window))
+        .function("window", reader(window_id, reads.clone(), "window", |s| &s.window))
         .function("theme", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null))))
         .function("settings", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null))))
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
         })
-        .function("openOverlay", |a| {
+        .function("openOverlay", move |a| {
             let mut spec = from_host(a.value(0)?);
             if spec.get("mod").is_none()
                 && let Some(old) = spec.get("piece").cloned()
@@ -1576,23 +1907,23 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 return Err(HostError::new("openOverlay needs { mod: \"<folder>\" } or { layout: {...} }"));
             }
             let id = new_overlay_id();
-            request(Request::OpenOverlay { id: id.clone(), spec });
+            request_window(window_id, Request::OpenOverlay { id: id.clone(), spec });
             Ok(id.into())
         })
-        .function("closeOverlay", |a| {
-            request(Request::CloseOverlay { id: a.string(0)?.to_owned() });
+        .function("closeOverlay", move |a| {
+            request_window(window_id, Request::CloseOverlay { id: a.string(0)?.to_owned() });
             Ok(HostValue::Null)
         })
-        .function("notify", |a| {
+        .function("notify", move |a| {
             let id = new_overlay_id();
             let n = from_host(a.value(0)?);
-            request(Request::OpenOverlay { id: id.clone(), spec: json!({ "kind": "toast", "notification": n }) });
+            request_window(window_id, Request::OpenOverlay { id: id.clone(), spec: json!({ "kind": "toast", "notification": n }) });
             Ok(id.into())
         })
         .function("placement", {
             let float = props.get("float").and_then(Value::as_str).map(str::to_owned);
             let reads = reads.clone();
-            move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(&reads, "floats", |s| s.floats.get(id).unwrap_or(&Value::Null))))
+            move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(window_id, &reads, "floats", |s| s.floats.get(id).unwrap_or(&Value::Null))))
         })
         .function("props", move |_| Ok(to_host(&props)))
         .function("shared", |a| {
@@ -1626,7 +1957,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         });
     if settings_frame {
         module
-            .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
+            .function("unavailableLayoutOptions", reader(window_id, reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
             .declarations(settings_frame_declarations())
     } else {
         module.declarations(DECLARATIONS)
@@ -1699,26 +2030,26 @@ pub fn install_check_policy() {
 pub fn install_policy() -> async_channel::Receiver<Request> {
     herdr_shell::policy::update_default(|p| {
         p.with_capabilities(capabilities())
-            .with_host_module(module(Instance { name: String::new(), props: Value::Null }, 0))
+            .with_host_module(module(0, Instance { name: String::new(), props: Value::Null }, 0))
             .expect("herdr module is valid")
     });
     let (tx, rx) = async_channel::unbounded();
-    let _ = REQUESTS.set(tx);
+    ROUTER.lock().unwrap().fallback = Some(tx);
     rx
 }
 
 /// Gives the next mod copy to load a policy of its own: its `herdr` module
-/// (its props, its identity) and its localStorage file. The shell hands every
+/// (its props, its window identity, its copy id) and its localStorage file. The shell hands every
 /// view a copy of the default, so each copy needs a fresh policy for its host
 /// module. Persistent storage is shared by path.
-/// Readies the next load of `inst`; returns the copy's number (for commands).
-pub fn prepare_load(inst: &Instance) -> u64 {
-    let (copy, policy) = mod_policy(inst);
+/// Readies the next load of `inst` in `window_id`; returns the copy's number (for commands).
+pub fn prepare_load_for(window_id: u64, inst: &Instance) -> u64 {
+    let (copy, policy) = mod_policy(window_id, inst);
     herdr_shell::policy::set_default(policy);
     copy
 }
 
-fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
+fn mod_policy(window_id: u64, inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
     let copy = COPY_SEQ.with(|s| {
         s.set(s.get() + 1);
         s.get()
@@ -1730,7 +2061,7 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
         // The shipped palette reads manifests even when the app home is outside the login home.
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(path)
-        .with_host_module(module(inst.clone(), copy))
+        .with_host_module(module(window_id, inst.clone(), copy))
         .expect("herdr module is valid");
     (copy, policy)
 }
@@ -1747,7 +2078,8 @@ fn mod_store_path(home: &Path, inst: &Instance) -> PathBuf {
     home.join("data").join(&inst.name).join(file)
 }
 
-pub fn handle_link(
+pub fn handle_link_for(
+    window_id: u64,
     name: &str,
     dir: &Path,
     click: &Value,
@@ -1755,7 +2087,7 @@ pub fn handle_link(
     cx: &mut App,
 ) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
     use std::{future::{Future, poll_fn}, pin::pin, task::Poll};
-    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null });
+    let (_, policy) = mod_policy(window_id, &Instance { name: name.to_owned(), props: Value::Null });
     let call = herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx);
     let timeout = cx.background_executor().timer(Duration::from_secs(30));
     async move {
@@ -1768,6 +2100,17 @@ pub fn handle_link(
             timeout.as_mut().poll(cx).map(|()| Err(anyhow::anyhow!("The link handler did not answer within 30 seconds.")))
         }).await
     }
+}
+
+#[cfg(test)]
+pub fn handle_link(
+    name: &str,
+    dir: &Path,
+    click: &Value,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
+    handle_link_for(active_window_id().unwrap_or(0), name, dir, click, window, cx)
 }
 
 pub fn check_link_mod(dir: &Path) -> anyhow::Result<bool> {
@@ -2158,12 +2501,12 @@ mod tests {
             let selection = json!({"start":{"row":5,"col":2},"end":{"row":1,"col":8}});
             publish_selection("t1", selection.clone());
             publish_terminals(list);
-            SNAPSHOT.with_borrow(|s| {
-                assert_eq!(s.terminals[0]["selection"], selection);
-                assert_eq!(s.terminals[1]["selection"], Value::Null);
+            with_window_ref(0, |w| {
+                assert_eq!(w.snapshot.terminals[0]["selection"], selection);
+                assert_eq!(w.snapshot.terminals[1]["selection"], Value::Null);
             });
             publish_selection("t1", Value::Null);
-            SNAPSHOT.with_borrow(|s| assert_eq!(s.terminals[0]["selection"], Value::Null));
+            with_window_ref(0, |w| assert_eq!(w.snapshot.terminals[0]["selection"], Value::Null));
         }).join().unwrap();
     }
 
@@ -2172,7 +2515,7 @@ mod tests {
         std::thread::spawn(|| {
             publish_panes(json!([{"pane":"p1"}, {"pane":"p2"}]));
             assert!(publish_pane_program_background("p1", Some(crate::vt::Rgb(24, 87, 149))));
-            let panes = read(&RefCell::new(LiveReads::default()), "panes", |s| &s.panes);
+            let panes = read(0, &RefCell::new(LiveReads::default()), "panes", |s| &s.panes);
             assert_eq!(panes, to_host(&json!([
                 {"pane":"p1", "program_background":"#185795"},
                 {"pane":"p2", "program_background":null},
@@ -2184,8 +2527,8 @@ mod tests {
     fn equal_snapshots_do_not_refresh_readers() {
         std::thread::spawn(|| {
             let reads = Rc::new(RefCell::new(LiveReads::default()));
-            LIVE_READS.with_borrow_mut(|copies| { copies.insert(1, Rc::downgrade(&reads)); });
-            read(&reads, "agents", |s| &s.agents);
+            LIVE_READS.with_borrow_mut(|copies| { copies.insert(1, (0, Rc::downgrade(&reads))); });
+            read(0, &reads, "agents", |s| &s.agents);
             assert!(!snapshot_changed(1));
             assert!(!publish_agents(json!([])));
             assert!(!snapshot_changed(1));
@@ -2205,13 +2548,13 @@ mod tests {
     fn loading_copies_reclaims_closed_command_channels_without_dispatch() {
         std::thread::spawn(|| {
             let inst = Instance { name: "test".into(), props: Value::Null };
-            let live = module(inst.clone(), 1);
+            let live = module(0, inst.clone(), 1);
             for copy in 2..102 {
-                drop(module(inst.clone(), copy));
+                drop(module(0, inst.clone(), copy));
                 COMMANDS.with_borrow(|commands| assert!(commands.len() <= 2));
             }
             drop(live);
-            let last = module(inst, 102);
+            let last = module(0, inst, 102);
             COMMANDS.with_borrow(|commands| assert_eq!(commands.len(), 1));
             drop(last);
         }).join().unwrap();
@@ -2228,9 +2571,9 @@ mod tests {
         let (second_tx, second) = async_channel::unbounded();
         let (hidden_tx, hidden) = async_channel::unbounded();
         COMMANDS.with_borrow_mut(|c| *c = vec![
-            (1, "same-mod".into(), first_tx),
-            (2, "same-mod".into(), second_tx),
-            (3, "same-mod".into(), hidden_tx),
+            (0, 1, "same-mod".into(), first_tx),
+            (0, 2, "same-mod".into(), second_tx),
+            (0, 3, "same-mod".into(), hidden_tx),
         ]);
         set_shown_copies([1, 2].into());
         assert!(send_command_to(2, "focus"));
@@ -2246,6 +2589,82 @@ mod tests {
         assert!(hidden.is_empty());
         COMMANDS.with_borrow_mut(Vec::clear);
         set_shown_copies(Default::default());
+    }
+
+    #[test]
+    fn window_snapshots_and_commands_stay_isolated_across_windows() {
+        std::thread::spawn(|| {
+            let (tx1, rx1) = async_channel::unbounded();
+            let (tx2, rx2) = async_channel::unbounded();
+            let w1 = register_window("main".into(), tx1);
+            let w2 = register_window("w-2".into(), tx2);
+            assert!(is_primary(w1));
+            assert!(!is_primary(w2));
+            assert_eq!(active_window_id(), Some(w2));
+
+            let reads1 = Rc::new(RefCell::new(LiveReads::default()));
+            let reads2 = Rc::new(RefCell::new(LiveReads::default()));
+            LIVE_READS.with_borrow_mut(|copies| {
+                copies.insert(101, (w1, Rc::downgrade(&reads1)));
+                copies.insert(202, (w2, Rc::downgrade(&reads2)));
+            });
+            publish_spaces_for(w1, json!([{"id": "sp1", "active": true}]));
+            publish_spaces_for(w2, json!([{"id": "sp2", "active": true}]));
+            assert_eq!(read(w1, &reads1, "spaces", |s| &s.spaces), to_host(&json!([{"id": "sp1", "active": true}])));
+            assert_eq!(read(w2, &reads2, "spaces", |s| &s.spaces), to_host(&json!([{"id": "sp2", "active": true}])));
+            assert!(!snapshot_changed(101));
+            assert!(!snapshot_changed(202));
+
+            // Updating w2 must not dirty or overwrite w1.
+            publish_spaces_for(w2, json!([{"id": "sp3", "active": true}]));
+            assert!(!snapshot_changed(101));
+            assert!(snapshot_changed(202));
+            assert_eq!(read(w1, &reads1, "spaces", |s| &s.spaces), to_host(&json!([{"id": "sp1", "active": true}])));
+
+            // Per-window mod commands reach only that window's copies.
+            let (c1_tx, c1_rx) = async_channel::unbounded();
+            let (c2_tx, c2_rx) = async_channel::unbounded();
+            COMMANDS.with_borrow_mut(|c| {
+                c.push((w1, 101, "editor".into(), c1_tx));
+                c.push((w2, 202, "editor".into(), c2_tx));
+            });
+            set_shown_copies_for(w1, [101].into());
+            set_shown_copies_for(w2, [202].into());
+            assert!(send_command_for(w1, "editor", "save"));
+            assert_eq!(c1_rx.try_recv().unwrap(), "save");
+            assert!(c2_rx.is_empty());
+
+            // Requests route cleanly to their owning window, and broadcasts reach both.
+            // Ignore any unrelated Request::Refresh broadcast by parallel tests calling set_shared().
+            let drain = |rx: &async_channel::Receiver<Request>| {
+                let mut out = Vec::new();
+                while let Ok(req) = rx.try_recv() {
+                    out.push(req);
+                }
+                out
+            };
+            let _ = drain(&rx1);
+            let _ = drain(&rx2);
+            request_window(w1, Request::SetWindowTitle(Some("only-w1".into())));
+            assert!(drain(&rx1).iter().any(|r| matches!(r, Request::SetWindowTitle(Some(t)) if t == "only-w1")));
+            assert!(!drain(&rx2).iter().any(|r| matches!(r, Request::SetWindowTitle(Some(t)) if t == "only-w1")));
+            broadcast(|| Request::SyncDocuments);
+            assert!(drain(&rx1).iter().any(|r| matches!(r, Request::SyncDocuments)));
+            assert!(drain(&rx2).iter().any(|r| matches!(r, Request::SyncDocuments)));
+
+            // Alert claims deduplicate by (terminal, kind, turn).
+            assert!(claim_alert("t-dedup", 1, 7));
+            assert!(!claim_alert("t-dedup", 1, 7));
+            assert!(claim_alert("t-dedup", 1, 8));
+
+            // Closing primary promotes the surviving window.
+            unregister_window(w1);
+            assert!(window_sender(w1).is_none());
+            assert!(window_sender(w2).is_some());
+            assert!(is_primary(w2));
+            unregister_window(w2);
+            assert!(window_sender(w2).is_none());
+        }).join().unwrap();
     }
 
     #[cfg(unix)]
@@ -2327,14 +2746,14 @@ mod tests {
     #[test]
     fn navigation_follows_mod_order() {
         let available = || vec!["t1".into(), "t2".into(), "t3".into()];
-        AGENT_ORDER.with(|s| s.borrow_mut().clear());
+        with_window_mut(0, |w| w.agent_order.clear());
         assert_eq!(agent_order(available()), available());
-        AGENT_ORDER.with(|s| *s.borrow_mut() = vec!["t3".into(), "gone".into(), "t1".into(), "t3".into()]);
+        with_window_mut(0, |w| w.agent_order = vec!["t3".into(), "gone".into(), "t1".into(), "t3".into()]);
         assert_eq!(agent_order(available()), vec!["t3", "t1", "t2"]);
         assert!(agent_order(Vec::new()).is_empty());
-        AGENT_ORDER.with(|s| *s.borrow_mut() = vec!["t2".into(), "t1".into(), "t3".into()]);
+        with_window_mut(0, |w| w.agent_order = vec!["t2".into(), "t1".into(), "t3".into()]);
         assert_eq!(agent_order(available()), vec!["t2", "t1", "t3"]);
-        AGENT_ORDER.with(|s| s.borrow_mut().clear());
+        with_window_mut(0, |w| w.agent_order.clear());
     }
 
     #[test]

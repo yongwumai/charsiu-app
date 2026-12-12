@@ -32,6 +32,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("space.new", &[opt("name"), opt("folder"), opt("tab"), opt("argv"), opt("task"), opt("machine"), opt("focus")],
         "Make a space: its name (default: none, so it's called after where its first terminal is), the folder its terminals start in (default: the focused terminal's), its first tab's name (default: none, so it's called by its number), optionally an agent (argv) and its first message (task), and the machine it lives on (`hc machine ls`; default the focused space's machine for keys and clicks, this computer for scripts; empty string: this computer; its terminals start in that machine's home unless folder). It is shown at once; focus false keeps the shown space and tab (with no space shown, the new space is shown)."),
     cmd("space.close", &[opt("id"), opt("confirmed")], "Close a space and end its terminals (asks first unless confirmed)."),
+    cmd("space.reopen", &[opt("index"), opt("name"), opt("window"), opt("focus")], "Reopen a recently closed space (default: index 1, the most recently closed) with its tabs, splits, mod panes and folders; set window: true to open it in a new OS window."),
     cmd("space.rename", &[opt("id"), opt("name")], "Rename a space (asks the person when no name; an empty name: called after where its first terminal is again)."),
     cmd("space.move", &[req("id"), req("index")], "Move a space to a position (1 = first)."),
     cmd("tab.new", &[opt("name"), opt("space"), opt("folder"), opt("argv"), opt("task"), opt("mod"), opt("props"), opt("focus")],
@@ -111,7 +112,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.hide", &[], "Hide the app (macOS)."),
     cmd("app.hide_others", &[], "Hide other apps (macOS)."),
     cmd("app.show_all", &[], "Show all apps (macOS)."),
-    cmd("window.close", &[], "Close the window (on Linux, quits)."),
+    cmd("window.new", &[opt("space"), opt("layout")], "Open a new Herdr window (optionally showing a specific space and/or layout)."),
+    cmd("window.close", &[], "Close the window (when it is the last window on Linux/Windows, quits)."),
     cmd("window.minimize", &[], "Minimize the window."),
     cmd("window.maximize", &[], "Maximize the window, or back."),
 ];

@@ -45,25 +45,26 @@ mod wsl;
 use gpui::*;
 
 const HELP: &str = "\
-herdr-app: the Herdr desktop app. With no arguments it opens the window.
+merdr: the Merdr desktop app (multi-window Herdr fork). With no arguments it opens the window.
 
 Usage:
-  herdr-app                        open the window
-  herdr-app ls                     spaces, their tabs and terminals, in the open window
-  herdr-app do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
-  herdr-app feedback <text>        draft feedback for the person to review and send
-  herdr-app commands               every command, its arguments, what it does
-  herdr-app status                 what the window shows, and any errors
-  herdr-app shot [file.png]        save the current window frame (default: herdr-shot.png)
-  herdr-app check <mod folder>     load a mod once and report what's wrong
-  herdr-app --skill                Agent Skill: driving the window, and where hc fits
-  herdr-app --version
+  merdr                            open the window
+  merdr windows                    list open windows with their id, space and layout
+  merdr [--window <id>] ls         spaces, their tabs and terminals, in the open window
+  merdr [--window <id>] do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
+  merdr feedback <text>            draft feedback for the person to review and send
+  merdr commands                   every command, its arguments, what it does
+  merdr [--window <id>] status     what the window shows, and any errors
+  merdr [--window <id>] shot [file.png]        save the current window frame (default: herdr-shot.png)
+  merdr check <mod folder>         load a mod once and report what's wrong
+  merdr --skill                    Agent Skill: driving the window, and where hc fits
+  merdr --version
 
 The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
-Home: ~/.config/herdr-app (HERDR_APP_HOME picks another).
+Home: ~/.config/merdr-app (MERDR_APP_HOME picks another).
 ";
 
 /// The folder tests put their scratch data in: `HERDR_TEST_TMPDIR` if set, else /var/tmp.
@@ -114,7 +115,7 @@ fn main() {
     // `herdr-app check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
         if args[1] == "check" && let Err(error) = prepare_wsl_check() {
-            eprintln!("herdr-app check: {error}");
+            eprintln!("merdr check: {error}");
             std::process::exit(1);
         }
         mods::install_check_policy();
@@ -127,7 +128,7 @@ fn main() {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("herdr-app check: {error:#}");
+                    eprintln!("merdr check: {error:#}");
                     std::process::exit(1);
                 }
             }
@@ -135,7 +136,7 @@ fn main() {
         herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
         return;
     }
-    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
+    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot" | "windows" | "--window")) {
         std::process::exit(control::client(&args[1..]));
     }
     // Anything else from a shell answers in the shell; only a bare launch opens the window.
@@ -145,9 +146,9 @@ fn main() {
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        Some("-V" | "--version" | "version") => return println!("herdr-app {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version" | "version") => return println!("merdr {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
-            eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
+            eprint!("merdr: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
         }
     }
@@ -184,7 +185,7 @@ fn main() {
                 // One that can't serve this app gets the screen that fixes it.
                 Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
                 Err(e) => {
-                    eprintln!("herdr-app: {e:#}");
+                    eprintln!("merdr: {e:#}");
                     Err(setup::Need::connection(e))
                 }
             }
@@ -199,7 +200,7 @@ fn main() {
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
     if let Err(e) = mods::write_workspace() {
-        eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
+        eprintln!("merdr: cannot write {}: {e}", mods::app_dir().display());
     }
 
     gpui_platform::application()
@@ -215,22 +216,31 @@ fn main() {
             mods::init(cx);
             // Not restarted for it: the update goes in when the app quits.
             cx.on_app_quit(|cx| {
+                // Mark quitting first so individual windows do not delete themselves from app-windows.json.
+                window::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
                 if let Some(active) = wsl::active()
                     && settings::load_connection_choices().is_ok_and(|choices| choices.wsl.as_deref() != Some(active))
                 {
                     wsl::keep_awake(false);
                 }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-                // Where the window was, for the next start (a quit never asks the window).
+                // Snapshot every open window before draining/closing so the next launch restores all of them.
+                let mut saved_windows = Vec::new();
+                let mut saved_primary_place = false;
                 for w in cx.windows() {
                     if let Some(w) = w.downcast::<window::AppWindow>() {
                         let _ = w.update(cx, |this, window, cx| {
-                            this.drain_documents(window, cx);
+                            saved_windows.push(this.capture_saved_window(window, cx));
+                            if !saved_primary_place || mods::is_primary(this.window_id()) {
+                                place::save(window, cx);
+                                saved_primary_place = true;
+                            }
+                            this.drain_documents(true, window, cx);
                             this.close_mods_now(deadline, window, cx);
-                            place::save(window, cx);
                         });
                     }
                 }
+                place::save_session(saved_windows);
                 mods::finish_shared();
                 telemetry::quit();
                 let _ = update::apply(update::Apply::Automatic);
@@ -246,41 +256,104 @@ fn main() {
                     let _ = settings::write_person(&settings::Person { zoom, ..Default::default() });
                 }
             }
-            let requests = mods::install_policy();
-            if let Some(tx) = mods::request_sender() {
-                control::listen(tx);
-            }
+            let _ = mods::install_policy();
+            control::listen();
             match core {
-                Ok(core) => open_main(core, requests, cx),
-                Err(need) => setup::open(need, requests, cx),
+                Ok(core) => open_main(core, cx),
+                Err(need) => setup::open(need, cx),
             }
         });
 }
 
-/// The main window, on a connected core.
-pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
-            let (window_bounds, display_id) = place::initial(cx);
-            let options = WindowOptions {
-                window_bounds: Some(window_bounds),
-                display_id,
-                // macOS: always see-through, so a layout can draw its own title bar
-                // live; the app drags the window (window/titlebar.rs).
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Herdr".into()),
-                    // Windows: hidden for good (it can't change live); the app draws it.
-                    appears_transparent: cfg!(any(target_os = "macos", windows)),
-                    traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
-                }),
-                app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                // Linux: open with the title bar the shipped layouts draw. Turning the
-                // system's off on the first render, while KWin maps the window, shrinks
-                // it to 20x20; turning it on later (a "system" layout) is fine.
-                window_decorations: Some(WindowDecorations::Client),
-                // Herdr Dev and other side-by-side builds get their own dock icon.
-                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
-                ..Default::default()
-            };
-            cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
-                .expect("cannot open the Herdr window");
+/// Launch configuration for opening an AppWindow (initial session restore or `window.new`).
+pub struct WindowLaunch {
+    pub slot_id: String,
+    pub initial_view: Option<mirror::View>,
+    pub initial_layout: Option<String>,
+    pub seed_model: Option<model::Model>,
+    /// Space ID explicitly requested for this window; survives an early stale doc read.
+    pub pinned_initial_space: Option<String>,
+    pub bounds: (WindowBounds, Option<DisplayId>),
+    pub is_initial: bool,
+}
+
+fn window_options(bounds: (WindowBounds, Option<DisplayId>)) -> WindowOptions {
+    let (window_bounds, display_id) = bounds;
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        display_id,
+        // macOS: always see-through, so a layout can draw its own title bar
+        // live; the app drags the window (window/titlebar.rs).
+        titlebar: Some(TitlebarOptions {
+            title: Some("Merdr".into()),
+            // Windows: hidden for good (it can't change live); the app draws it.
+            appears_transparent: cfg!(any(target_os = "macos", windows)),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
+        }),
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
+        // Linux: open with the title bar the shipped layouts draw. Turning the
+        // system's off on the first render, while KWin maps the window, shrinks
+        // it to 20x20; turning it on later (a "system" layout) is fine.
+        window_decorations: Some(WindowDecorations::Client),
+        // Merdr keeps its own Dock icon and app_id separate from Herdr.
+        app_id: Some(
+            std::env::var("MERDR_APP_ID")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "merdr-app".into()),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Restores all saved OS windows (or opens the primary window on first launch).
+pub fn open_main(core: std::sync::Arc<hc::Core>, cx: &mut App) {
+    let session = place::load_session();
+    for (index, saved) in session.into_iter().enumerate() {
+        let launch = WindowLaunch {
+            slot_id: saved.id,
+            initial_view: saved.view,
+            initial_layout: saved.layout,
+            seed_model: None,
+            pinned_initial_space: None,
+            bounds: place::bounds_for(saved.place.as_ref(), cx),
+            is_initial: index == 0,
+        };
+        let _ = open_additional_window(core.clone(), launch, cx);
+    }
+    cx.activate(true);
+}
+
+/// Opens a new OS window inside the running Herdr process and registers it with the router.
+pub fn open_additional_window(core: std::sync::Arc<hc::Core>, launch: WindowLaunch, cx: &mut App) -> Result<u64, String> {
+    let (tx, rx) = async_channel::unbounded();
+    // 提前登记初始 Space，防止启动并发加载文档时被主窗口重复弹出同一 Space 的窗口。
+    let claimed_space = launch
+        .pinned_initial_space
+        .clone()
+        .or_else(|| launch.seed_model.as_ref().and_then(|m| m.active.clone()))
+        .or_else(|| launch.initial_view.as_ref().and_then(|v| v.active().map(str::to_owned)));
+    let window_id = mods::register_window_with_space(launch.slot_id.clone(), claimed_space, tx);
+    let options = window_options(launch.bounds);
+    let opened = cx.open_window(options, |window, cx| {
+        cx.new(|cx| window::AppWindow::with_launch(core, window_id, launch, rx, window, cx))
+    });
+    match opened {
+        Ok(handle) => {
+            let _ = handle.update(cx, |this, window, cx| {
+                let entry = this.capture_saved_window(window, cx);
+                place::register_window(entry);
+                window.activate_window();
+            });
+            // 通知其余窗口刷新各 Space 的 `window_open` 占用状态。
+            mods::broadcast_others(window_id, || mods::Request::RefreshOpenSpaces);
             cx.activate(true);
+            Ok(window_id)
+        }
+        Err(error) => {
+            mods::unregister_window(window_id);
+            Err(format!("cannot open a new Herdr window: {error:#}"))
+        }
+    }
 }

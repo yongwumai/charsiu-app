@@ -157,7 +157,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("props".into(), props),
         ("checking".into(), json!(false)),
         ("machines".into(), json!([{ "name": null, "layout": "ready" }])),
-        ("spaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null),
+        ("spaces".into(), json!([])), ("recentSpaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null),
         ("layout".into(), serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap()),
         ("layoutOptions".into(), json!({})),
         ("layouts".into(), json!(crate::window::shipped_layouts())),
@@ -176,6 +176,9 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         values.insert("spaces".into(), json!([
             {"id":"s1","index":1,"name":"Local","folder":"/fixture/project","machine":null,"branch":"main","active":true,"status":"working","tabs":[{"id":"tab1","index":1,"name":"Build","active":true,"status":"working","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":1700000000000i64,"working_since":1700000000000i64}]},
             {"id":"s2","index":2,"name":"Remote","folder":"/remote/project","machine":"remote","branch":null,"active":false,"status":"done","tabs":[{"id":"tab2","index":1,"name":"Done","active":true,"status":"done","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null}]}
+        ]));
+        values.insert("recentSpaces".into(), json!([
+            {"index":1,"name":"Archive","display_name":"Archive","folder":"/fixture/archive","machine":null,"closed_at":1700000000000i64,"tabs":2,"panes":3,"tab_names":["dev","logs"]}
         ]));
         values.insert("panes".into(), json!([{"pane":"p1","terminal":"t1","tab":"tab1","title":"Build","cwd":"/fixture/project","branch":"main","status":"working","app":"pi","program":program,"focused":true,"zoomed":false}, {"pane":"p2","terminal":"t2","tab":"tab2","title":"Remote task","cwd":"/remote/project","branch":null,"status":"done","app":"pi","program":program,"focused":false,"zoomed":false}]));
         values.insert("terminals".into(), json!([{"address":"t1","name":"Build","title":"Build","argv":["pi"],"parent":null,"labels":{},"state":"running","status":"working","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}, {"address":"t2","name":"Remote task","title":"Remote task","argv":["pi"],"parent":null,"labels":{},"state":"running","status":"done","report":{"app":"pi"},"program":program,"cwd":"/remote/project"}]));
@@ -646,6 +649,41 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn sidebar_files_and_window_new_dialog_render_cleanly(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. 侧边栏模式下的 files 模块渲染当前 Space 切换头与搜索入口；窄条 rail 下渲染折叠图标。
+    let files_values = fixture(true, json!({"bare": true, "sidebar": true}), updates("current", "current"));
+    let files_tree = describe_with_values(cx, &staged, "mods/files", files_values, None).unwrap();
+    assert!(files_tree.contains("files-space-switch"), "{files_tree}");
+    assert!(files_tree.contains("Local"), "{files_tree}");
+    assert!(files_tree.contains("files-palette"), "{files_tree}");
+
+    let mut narrow_files = fixture(true, json!({"bare": true, "sidebar": true}), updates("current", "current"));
+    narrow_files.get_mut("layout").unwrap()["children"][0]["size"]["px"] = json!(44);
+    let narrow_tree = describe_with_values(cx, &staged, "mods/files", narrow_files, None).unwrap();
+    assert!(narrow_tree.contains("files-rail-expand"), "{narrow_tree}");
+
+    // 2. window-new 对话框渲染选择文件夹入口、当前 Space 与已开窗口的 Switch 标记。
+    let mut wn_values = fixture(true, json!({"overlay": "window-new"}), updates("current", "current"));
+    wn_values.insert("checking".into(), json!(true));
+    if let Some(arr) = wn_values.get_mut("spaces").and_then(Value::as_array_mut) {
+        if let Some(first) = arr.get_mut(0).and_then(Value::as_object_mut) {
+            first.insert("window_open".into(), json!(true));
+        }
+        if let Some(second) = arr.get_mut(1).and_then(Value::as_object_mut) {
+            second.insert("window_open".into(), json!(true));
+        }
+    }
+    let wn_tree = describe_with_values(cx, &staged, "mods/window-new", wn_values, None).unwrap();
+    assert!(wn_tree.contains("New Window"), "{wn_tree}");
+    assert!(wn_tree.contains("Choose folder…"), "{wn_tree}");
+    assert!(wn_tree.contains("Current"), "{wn_tree}");
+    assert!(wn_tree.contains("Switch"), "{wn_tree}");
+}
+
 /// A mod's localStorage write lands on the executor; one that lands after the
 /// staged folder's drop recreates it, and the folder outlives the test.
 #[gpui::test]
@@ -709,7 +747,8 @@ fn herdr_tabs_keep_window_controls_and_the_active_tab_in_narrow_windows(cx: &mut
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for platform in ["linux", "windows"] {
-        for (width, sidebar, panels) in [(640, 268, true), (530, 268, false), (420, 268, false), (420, 44, true)] {
+        // main.json 左侧已有 sidebar-files，因此标签栏右侧仅保留 Changes 面板按钮。
+        for (width, sidebar, changes_shown) in [(640, 268, true), (420, 268, false), (420, 44, true)] {
             let mut values = fixture(true, props(), updates("current", "current"));
             values.insert("checking".into(), json!(true));
             values.insert("window".into(), json!({"platform":platform,"buttons":true,"maximized":true}));
@@ -720,8 +759,8 @@ fn herdr_tabs_keep_window_controls_and_the_active_tab_in_narrow_windows(cx: &mut
             for visible in ["tab-tab1", "tab-new", "win-min.svg", "win-restore.svg", "win-close.svg"] {
                 assert!(tree.contains(visible), "{platform}, {width}, {sidebar}: {tree}");
             }
-            assert_eq!(tree.contains("mods/files/file.svg"), panels, "{tree}");
-            assert_eq!(tree.contains("mods/changes/changes.svg"), panels, "{tree}");
+            assert!(!tree.contains("mods/files/file.svg"), "{tree}");
+            assert_eq!(tree.contains("mods/changes/changes.svg"), changes_shown, "{tree}");
         }
     }
 }

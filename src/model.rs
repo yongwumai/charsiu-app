@@ -3,7 +3,7 @@
 //! how they're split. Plus which pane has focus and agent attention (done vs
 //! seen) with Herdr's rollup. Pure data; the window drives it.
 
-use crate::layout::{Axis, Content, Node};
+use crate::layout::{Axis, Content, Kind, Node, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -45,11 +45,233 @@ pub struct Space {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
-/// A closed space, so opening it again doesn't ask for its name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A closed space, remembered so it can be reopened with its tabs, split tree,
+/// pane titles, mod panes, and each terminal's last live folder.
+/// Older `view.json` entries containing only `name` and `folder` deserialize cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recent {
     pub name: String,
     pub folder: String,
+    /// Repo/display name captured at close time for unnamed spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Remote machine name if the space lived on another core; None for this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Epoch milliseconds when the space was closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<u64>,
+    /// Index of the active tab within `tabs` when closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<usize>,
+    /// Full tab and split layout snapshot for structural restore.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<RecentTab>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecentTab {
+    #[serde(default)]
+    pub name: String,
+    pub root: RecentNode,
+    /// Depth-first index of the focused leaf pane when closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_leaf: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum RecentNode {
+    Row {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Size>,
+        #[serde(default)]
+        children: Vec<RecentNode>,
+    },
+    Column {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Size>,
+        #[serde(default)]
+        children: Vec<RecentNode>,
+    },
+    Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Size>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    Mod {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Size>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(rename = "mod")]
+        name: String,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        props: Value,
+    },
+}
+
+impl Default for RecentNode {
+    fn default() -> Self {
+        Self::Terminal { size: None, title: None, cwd: None }
+    }
+}
+
+impl RecentNode {
+    fn from_node(
+        node: &Node,
+        pane_folders: &BTreeMap<String, String>,
+        fallback_folder: &str,
+        focused_pane: Option<&str>,
+        leaf_counter: &mut usize,
+        focused_leaf: &mut Option<usize>,
+    ) -> Option<Self> {
+        match &node.kind {
+            Kind::Row { children } | Kind::Column { children } => {
+                let is_row = matches!(node.kind, Kind::Row { .. });
+                let mut rebuilt = Vec::new();
+                for child in children {
+                    if let Some(c) = Self::from_node(child, pane_folders, fallback_folder, focused_pane, leaf_counter, focused_leaf) {
+                        rebuilt.push(c);
+                    }
+                }
+                if rebuilt.is_empty() {
+                    return None;
+                }
+                if is_row {
+                    Some(Self::Row { size: node.size, children: rebuilt })
+                } else {
+                    Some(Self::Column { size: node.size, children: rebuilt })
+                }
+            }
+            Kind::Block { content: Content::Terminal { .. } } => {
+                let idx = *leaf_counter;
+                *leaf_counter += 1;
+                if focused_pane == Some(node.id.as_str()) {
+                    *focused_leaf = Some(idx);
+                }
+                let cwd = pane_folders
+                    .get(&node.id)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| (!fallback_folder.is_empty()).then(|| fallback_folder.to_owned()));
+                Some(Self::Terminal { size: node.size, title: node.title.clone(), cwd })
+            }
+            Kind::Block { content: Content::Mod { name, props } } => {
+                let idx = *leaf_counter;
+                *leaf_counter += 1;
+                if focused_pane == Some(node.id.as_str()) {
+                    *focused_leaf = Some(idx);
+                }
+                Some(Self::Mod { size: node.size, title: node.title.clone(), name: name.clone(), props: props.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn pane_count(&self) -> usize {
+        match self {
+            Self::Row { children, .. } | Self::Column { children, .. } => children.iter().map(Self::pane_count).sum(),
+            Self::Terminal { .. } | Self::Mod { .. } => 1,
+        }
+    }
+
+    pub fn first_cwd(&self) -> Option<&str> {
+        match self {
+            Self::Row { children, .. } | Self::Column { children, .. } => children.iter().find_map(Self::first_cwd),
+            Self::Terminal { cwd, .. } => cwd.as_deref().filter(|s| !s.is_empty()),
+            Self::Mod { .. } => None,
+        }
+    }
+}
+
+impl Recent {
+    pub fn capture(
+        space: &Space,
+        pane_folders: &BTreeMap<String, String>,
+        folder_info: &HashMap<String, FolderInfo>,
+    ) -> Self {
+        let active_tab = space.active.as_deref().and_then(|id| space.tabs.iter().position(|t| t.id == id));
+        let mut tabs = Vec::with_capacity(space.tabs.len());
+        for tab in &space.tabs {
+            let mut leaf_counter = 0usize;
+            let mut focused_leaf = None;
+            let root = RecentNode::from_node(
+                &tab.root,
+                pane_folders,
+                &space.folder,
+                tab.focused.as_deref(),
+                &mut leaf_counter,
+                &mut focused_leaf,
+            )
+            .unwrap_or_else(|| RecentNode::Terminal {
+                size: None,
+                title: None,
+                cwd: (!space.folder.is_empty()).then(|| space.folder.clone()),
+            });
+            tabs.push(RecentTab { name: tab.name.clone(), root, focused_leaf });
+        }
+        let folder = tabs
+            .iter()
+            .find_map(|t| t.root.first_cwd())
+            .map(str::to_owned)
+            .unwrap_or_else(|| space.folder.clone());
+        let display_name = if space.name.is_empty() {
+            space
+                .tabs
+                .iter()
+                .flat_map(|c| c.root.terminals())
+                .next()
+                .and_then(|n| n.terminal().and_then(|a| folder_info.get(a)))
+                .map(|info| folder_name(&info.top, ""))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        Self {
+            name: space.name.clone(),
+            folder,
+            display_name,
+            machine: space.machine.clone(),
+            closed_at: Some(now_ms()),
+            active_tab,
+            tabs,
+        }
+    }
+
+    pub fn display_name(&self, home: &str) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        if let Some(name) = self.display_name.as_deref().filter(|s| !s.is_empty()) {
+            return name.to_owned();
+        }
+        folder_name(&self.folder, home)
+    }
+
+    pub fn pane_count(&self) -> usize {
+        if self.tabs.is_empty() {
+            1
+        } else {
+            self.tabs.iter().map(|t| t.root.pane_count()).sum()
+        }
+    }
+
+    /// Two history entries identify the same space when they match on machine + explicit name,
+    /// or (when both are unnamed) on machine + folder so closing two different unnamed folders keeps both.
+    pub fn same_target(&self, other: &Self) -> bool {
+        if self.machine != other.machine {
+            return false;
+        }
+        if !self.name.is_empty() || !other.name.is_empty() {
+            self.name == other.name
+        } else {
+            self.folder == other.folder
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,7 +302,7 @@ pub struct Agent {
     pub since: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Model {
     pub spaces: Vec<Space>,
     /// The selected space.
@@ -170,14 +392,22 @@ impl Space {
 }
 
 impl Model {
-    pub fn fresh_id(&mut self, prefix: &str) -> String {
+    pub fn new_id(prefix: &str) -> String {
         use std::hash::{BuildHasher, Hasher};
         let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
         format!("{prefix}{:016x}{:016x}", random(), random())
     }
 
+    pub fn new_id_on(prefix: &str, machine: Option<&str>) -> String {
+        crate::mirror::qualify(&Self::new_id(prefix), machine)
+    }
+
+    pub fn fresh_id(&mut self, prefix: &str) -> String {
+        Self::new_id(prefix)
+    }
+
     pub fn fresh_id_on(&mut self, prefix: &str, machine: Option<&str>) -> String {
-        crate::mirror::qualify(&self.fresh_id(prefix), machine)
+        Self::new_id_on(prefix, machine)
     }
 
     /// Machine blocks have one order on every screen; order inside each stays shared.
@@ -300,7 +530,13 @@ impl Model {
         let show = show || self.active_index().is_none();
         let active = Some(ctx.id.clone());
         self.spaces.push(Space { id: id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), machine: None, tabs: vec![ctx], active, rest: Default::default() });
-        self.recent.retain(|r| r.name != name);
+        self.recent.retain(|r| {
+            if !name.is_empty() {
+                r.name != name
+            } else {
+                !(r.name.is_empty() && r.folder == folder)
+            }
+        });
         if show {
             self.active = Some(id.to_owned());
         }
@@ -401,6 +637,17 @@ impl Model {
 
     /// Removes a pane. Returns what else closed: the tab, and the space if it was its last.
     pub fn remove_pane(&mut self, pane_id: &str) -> (bool, bool) {
+        // When closing the very last pane of a space, remove the whole space before
+        // stripping the pane/tab so `Recent::capture` keeps its tab name, pane title and live folder.
+        if let Some(space_id) = self.spaces.iter().find_map(|p| {
+            let only_tab = p.tabs.len() == 1;
+            let tab = p.tabs.first()?;
+            let panes = tab.root.panes();
+            (only_tab && panes.len() == 1 && panes[0].id == pane_id).then(|| p.id.clone())
+        }) {
+            self.remove_space(&space_id);
+            return (true, true);
+        }
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
         c.root.remove(pane_id);
         // One pane left is all there is to show: the zoom ends with the split.
@@ -425,6 +672,11 @@ impl Model {
     /// Removes a tab. Returns its terminal addresses and whether its space closed.
     pub fn remove_tab(&mut self, ctx: &str) -> (Vec<String>, bool) {
         let Some(pi) = self.spaces.iter().position(|p| p.tab(ctx).is_some()) else { return (vec![], false) };
+        // Keep the last tab inside the space when closing it so `Recent::capture` preserves its structure.
+        if self.spaces[pi].tabs.len() == 1 {
+            let id = self.spaces[pi].id.clone();
+            return (self.remove_space(&id), true);
+        }
         let p = &mut self.spaces[pi];
         let ci = p.tabs.iter().position(|c| c.id == ctx).unwrap();
         let removed = p.tabs.remove(ci);
@@ -432,21 +684,17 @@ impl Model {
             // The tab that slides into the slot, or the last one.
             p.active = p.tabs.get(ci).or(p.tabs.last()).map(|c| c.id.clone());
         }
-        let closed = p.tabs.is_empty();
-        if closed {
-            let id = p.id.clone();
-            self.remove_space(&id);
-        }
-        (addresses(&removed.root), closed)
+        (addresses(&removed.root), false)
     }
 
-    /// Removes a space (remembered in `recent`). Returns its terminal addresses.
+    /// Removes a space (remembered in `recent` with its full tab/split snapshot). Returns its terminal addresses.
     pub fn remove_space(&mut self, id: &str) -> Vec<String> {
         let Some(pi) = self.spaces.iter().position(|p| p.id == id) else { return vec![] };
         let was_active = self.active_index() == Some(pi);
         let p = self.spaces.remove(pi);
-        self.recent.retain(|r| r.name != p.name);
-        self.recent.insert(0, Recent { name: p.name.clone(), folder: p.folder.clone() });
+        let entry = Recent::capture(&p, &self.pane_folders, &self.folder_info);
+        self.recent.retain(|r| !r.same_target(&entry));
+        self.recent.insert(0, entry);
         self.recent.truncate(20);
         if was_active {
             self.active = self.spaces.get(pi).or(self.spaces.last()).map(|p| p.id.clone());
@@ -871,13 +1119,58 @@ mod tests {
         assert_eq!(m.active.as_deref(), Some("p2"));
         assert_eq!(m.remove_pane("x3"), (true, true));
         assert_eq!(m.active.as_deref(), Some("p1"));
-        assert_eq!(m.recent, [Recent { name: "web".into(), folder: "/src/web".into() }]);
+        assert_eq!(m.recent.len(), 1);
+        assert_eq!(m.recent[0].name, "web");
+        assert_eq!(m.recent[0].folder, "/src/web");
+        assert_eq!(m.recent[0].tabs.len(), 1);
+        assert_eq!(m.recent[0].tabs[0].name, "deploy");
+        assert_eq!(m.recent[0].pane_count(), 1);
         // A tab closes with its last pane; the space stays while it has another.
         assert_eq!(m.remove_pane("x2"), (true, false));
         assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c1"));
         // Opening it again takes it off the recent list.
         m.add_space("p4", "web", "/src/web", Tab::new("c4", "x", "x4", "t4"));
         assert!(m.recent.is_empty());
+    }
+
+    #[test]
+    fn closing_spaces_captures_splits_mod_panes_live_folders_and_keeps_distinct_unnamed_folders() {
+        let mut m = Model::default();
+        let mut tab1 = Tab::new("tb1", "editor", "p1", "t1");
+        tab1.root.find_mut("p1").unwrap().title = Some("shell".into());
+        m.add_space("sp1", "", "/start", tab1);
+        assert!(m.split("p1", Axis::Row, "p2", "t2"));
+        let mod_pane = Node::block("p3", Content::Mod { name: "files".into(), props: json!({ "root": "/repo/app" }) });
+        assert!(m.split_with("p2", Axis::Column, mod_pane));
+        m.add_tab("sp1", Tab::new("tb2", "logs", "p4", "t4"));
+        m.pane_folders.insert("p1".into(), "/repo/app/backend".into());
+        m.pane_folders.insert("p2".into(), "/repo/app/frontend".into());
+        m.pane_folders.insert("p4".into(), "/repo/app/logs".into());
+
+        // Second unnamed space in a different folder must stay separate in history.
+        m.add_space("sp2", "", "/other", Tab::new("tb3", "run", "p5", "t5"));
+        m.pane_folders.insert("p5".into(), "/other/live".into());
+
+        m.remove_space("sp1");
+        m.remove_space("sp2");
+        assert_eq!(m.recent.len(), 2);
+        assert_eq!(m.recent[0].folder, "/other/live");
+        let saved = &m.recent[1];
+        assert_eq!(saved.folder, "/repo/app/backend");
+        assert_eq!(saved.active_tab, Some(1));
+        assert_eq!(saved.tabs.len(), 2);
+        assert_eq!(saved.tabs[0].name, "editor");
+        assert_eq!(saved.tabs[0].root.pane_count(), 3);
+        assert_eq!(saved.tabs[0].focused_leaf, Some(2));
+        assert_eq!(saved.tabs[1].name, "logs");
+        assert_eq!(saved.pane_count(), 4);
+
+        // Legacy view.json entries without tabs/machine still deserialize cleanly.
+        let legacy: Recent = serde_json::from_value(json!({ "name": "old", "folder": "/legacy" })).unwrap();
+        assert_eq!(legacy.name, "old");
+        assert_eq!(legacy.folder, "/legacy");
+        assert!(legacy.tabs.is_empty());
+        assert_eq!(legacy.pane_count(), 1);
     }
 
     #[test]

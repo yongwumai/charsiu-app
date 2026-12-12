@@ -6,7 +6,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { agents, recentSpaces, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
@@ -57,6 +57,7 @@ export default class Picker extends View {
     this.at = null;
     this.scroll = 0;
     this.showEarlier = false;
+    this.showRecent = false;
     this.machines = [];
     this.handle = cx.focus_handle();
     cx.spawn(async (cx) => {
@@ -104,13 +105,20 @@ export default class Picker extends View {
       out.push({ kind: "earlier", count: quiet.length });
       if (this.showEarlier || f) quiet.forEach(add);
     }
+    const closed = recentSpaces().filter((r) => !f || [r.display_name, r.name, r.folder, r.machine ?? "", ...(r.tab_names ?? [])].join(" ").toLowerCase().includes(f));
+    if (closed.length) {
+      out.push({ kind: "recent_head", count: closed.length });
+      if (this.showRecent || f) {
+        for (const r of closed) out.push({ kind: "recent", r });
+      }
+    }
     out.push({ kind: "new" });
     out.push({ kind: "space", machine: null });
     for (const m of this.machines) out.push({ kind: "space", machine: m });
     return out;
   }
 
-  go(r, cx) {
+  go(r, cx, inWindow = false) {
     if (!r) return;
     if (r.kind === "earlier") {
       this.at = this.rows().filter(r => r.kind !== "head").findIndex(r => r.kind === "earlier");
@@ -119,8 +127,16 @@ export default class Picker extends View {
       cx.notify();
       return;
     }
+    if (r.kind === "recent_head") {
+      this.at = this.rows().filter(r => r.kind !== "head").findIndex(r => r.kind === "recent_head");
+      this.showRecent = !this.showRecent;
+      this.input.focus();
+      cx.notify();
+      return;
+    }
     this.close();
     if (r.kind === "ctx") run("tab.select", { id: r.ctx.id });
+    else if (r.kind === "recent") run("space.reopen", inWindow ? { index: r.r.index, window: true } : { index: r.r.index });
     else if (r.kind === "new") run("tab.new");
     else if (r.kind === "space") run("space.new", { machine: r.machine ?? "" });
   }
@@ -141,7 +157,7 @@ export default class Picker extends View {
     // One continuous strip: each row (and the group title before it) at a fixed
     // y. Scrolling moves the strip only as far as it takes to keep the selected
     // row in view, so the arrows can't run the selection off the list.
-    const H = { head: 29, earlier: 35, new: 36, ctx: 32, space: 32 };
+    const H = { head: 29, earlier: 35, recent_head: 35, recent: 32, new: 36, ctx: 32, space: 32 };
     const tops = [];
     let y = 0;
     rows.forEach((r) => { tops.push(y); y += H[r.kind] ?? 32; });
@@ -191,7 +207,64 @@ export default class Picker extends View {
           .on_click((_e, cx) => this.go(r, cx))
           .child(`earlier: ${r.count} quiet space${r.count > 1 ? "s" : ""} ${this.showEarlier ? "▴" : "▾"}`);
       }
+      if (r.kind === "recent_head") {
+        return h_flex()
+          .id("pk-recent-head")
+          .mt(6)
+          .px(10)
+          .py(6)
+          .gap(8)
+          .items_center()
+          .border_t(1)
+          .border_color(t.border)
+          .text_size(12)
+          .text_color(t.dim)
+          .cursor_pointer()
+          .when(r === sel, (el) => el.bg(t.hover).text_color(t.foreground))
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.go(r, cx))
+          .child(svg("mods/workspace-chrome/clock.svg").size(12).flex_none())
+          .child(`recently closed: ${r.count} space${r.count > 1 ? "s" : ""} ${this.showRecent || this.filter ? "▴" : "▾"}`);
+      }
       const on = r === sel;
+      if (r.kind === "recent") {
+        const tabs = r.r.tabs || 1;
+        const meta = `${r.r.machine ? `${r.r.machine} · ` : ""}${tabs} tab${tabs > 1 ? "s" : ""} · ${r.r.panes || 1} pane${(r.r.panes || 1) > 1 ? "s" : ""}`;
+        return h_flex()
+          .id(`pk-recent-${r.r.index}`)
+          .mx(4)
+          .px(10)
+          .h(32)
+          .rounded(7)
+          .gap(8)
+          .items_center()
+          .cursor_pointer()
+          .when(on, (el) => el.bg(t.hover))
+          .hover((s) => s.bg(t.hover))
+          .when(Boolean(r.r.folder), (el) => el.tooltip(r.r.folder))
+          .on_click((_e, cx) => this.go(r, cx, false))
+          .child(svg(`mods/workspace-chrome/${r.r.machine ? "server" : "clock"}.svg`).size(12).flex_none().text_color(t.dim))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(r.r.display_name || r.r.name || r.r.folder || "Space"))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(meta))
+          .child(
+            h_flex()
+              .id(`pk-recent-win-${r.r.index}`)
+              .size(22)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(5)
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.selected).text_color(t.foreground))
+              .tooltip("Reopen in new window")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.go(r, cx, true);
+              })
+              .child(svg("mods/workspace-chrome/monitor.svg").size(12)),
+          );
+      }
       if (r.kind === "new" || r.kind === "space") {
         const label = r.kind === "new" ? "new tab" : r.machine ? `new space on ${r.machine}` : "new space";
         return h_flex()

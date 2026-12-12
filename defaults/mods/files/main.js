@@ -1,7 +1,16 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, layout, run, shared } from "herdr";
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -271,15 +280,55 @@ export default class Files extends View {
     else this.refreshIfDue(cx);
     const t = theme();
     const font = this.code ? settings() : null;
-    const bare = props()?.bare === true;
-    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
-      .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
+    const p = props();
+    const bare = p?.bare === true;
+    const sidebar = p?.sidebar === true;
+    const sidebarNode = sidebar ? findNode(layout(), "sidebar") : null;
+    const sidebarWidth = sidebarNode?.size?.px;
+    const narrow = sidebar && typeof sidebarWidth === "number" && sidebarWidth < 160;
+    const activeSpace = spaces().find(s => s.active);
+    const rootName = activeSpace?.name || this.root?.split(/[\\/]/).pop() || "Files";
+
+    if (narrow) {
+      const expand = () => {
+        const keyName = JSON.stringify(["sidebar.width", shared("layout")]);
+        const remembered = shared(keyName) ?? shared("sidebar.width");
+        run("layout.resize", { id: "sidebar", px: typeof remembered === "number" && remembered >= 160 ? remembered : 268 });
+      };
+      return v_flex().id("files").size_full().items_center().pt(6).gap(6)
+        .child(h_flex().id("files-rail-expand").size(30).rounded(7).items_center().justify_center()
+          .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .tooltip(`${rootName} — Expand files`).on_click(expand)
+          .child(svg("mods/files/folder.svg").size(15)));
+    }
+
+    const header = sidebar
+      ? h_flex().h(32).flex_none().px(10).gap(6).items_center().text_size(12.5)
+        .when(Boolean(this.file), el => el
+          .child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground))
+            .on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←"))
+          .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(this.file)))
+        .when(!this.file, el => el
+          .child(h_flex().id("files-space-switch").flex_1().min_w(0).h(26).px(6).gap(6).items_center().rounded(6)
+            .hover(s => s.bg(t.hover)).cursor_pointer().tooltip(this.root ? `${rootName} (${this.root}) — Switch or open window` : "Switch or open window")
+            .on_click(() => run("window.new"))
+            .child(svg("mods/files/folder.svg").size(14).flex_none().text_color(t.muted))
+            .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(rootName))
+            .child(svg("mods/workspace-chrome/chevron-down.svg").size(12).flex_none().text_color(t.dim)))
+          .child(h_flex().id("files-palette").size(24).flex_none().items_center().justify_center().rounded(6)
+            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+            .tooltip("Search or run").on_click(() => run("app.palette"))
+            .child(svg("mods/workspace-chrome/search.svg").size(13))))
+      : h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""));
+
+    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .child(header)
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))

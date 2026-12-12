@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, openOverlay, props, recentSpaces, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
@@ -47,10 +47,25 @@ export default class SheetSide extends View {
       return hasLights && window()?.titlebar === "none" ? rail : rail.pt(11).items_center().child(toggle);
     }
 
-    // The window buttons take this row's left side, so the search field sits under them.
+    const newWin = this.button(t, "sheet-new-window", "plus", "New window / Open space", () => run("window.new"));
+    const recent = recentSpaces().length > 0
+      ? this.button(t, "sheet-top-recent", "clock", "Recently closed spaces", () =>
+        openOverlay({ mod: "sheet-side", kind: "popup", width: 280, height: 320, props: { menu: "recent" } }))
+      : null;
+
+    // The window buttons take this row's left side; keep new-window / history / sidebar toggle on the right.
     // pt(11): the row's middle meets the tab labels' (46 - 35/2), one line across the top.
-    if (hasLights) return h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle);
-    return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width)).child(toggle);
+    if (hasLights) {
+      return h_flex().size_full().pt(11).pr(8).gap(2).items_center().justify_end()
+        .when(Boolean(recent), el => el.child(recent))
+        .child(newWin)
+        .child(toggle);
+    }
+    return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center()
+      .child(this.search(t, mac, width))
+      .when(Boolean(recent), el => el.child(recent))
+      .child(newWin)
+      .child(toggle);
   }
 
   // "Agents 12": the window has no status row to count them. Grouped by space, no
@@ -110,6 +125,7 @@ export default class SheetSide extends View {
       this.narrow = narrow;
       this.revealSpace();
     }
+    const hasRecent = recentSpaces().length > 0;
     return v_flex().size_full().min_h(0).text_size(13)
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
@@ -117,7 +133,12 @@ export default class SheetSide extends View {
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
-        .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
+        .child(h_flex().gap(2).items_center()
+          .when(!narrow && hasRecent, el => el.child(
+            this.button(t, "sheet-recent-spaces", "clock", "Recently closed spaces", () =>
+              openOverlay({ mod: "sheet-side", kind: "popup", width: 280, height: 320, props: { menu: "recent" } })),
+          ))
+          .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new")))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {

@@ -1,9 +1,13 @@
-//! Where the window was: its size, its place on which display, and whether it
-//! was maximized or full screen. Kept in `window.json` so the next start opens
-//! it the same way.
+//! Where the window(s) were: size, display, maximized/fullscreen state, active
+//! view and layout.
+//!
+//! Single-window bounds continue to be written to `window.json` for backwards
+//! compatibility, while multi-window sessions persist all live OS windows in
+//! `app-windows.json` (kept distinct from `windows.json`, which stores floating
+//! mod overlays in `window/movable.rs`).
 
-use std::cell::RefCell;
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{App, Bounds, DisplayId, Pixels, Task, Window, WindowBounds, point, px, size};
@@ -11,6 +15,8 @@ use serde::{Deserialize, Serialize};
 
 /// The first start's size.
 const FIRST: (f32, f32) = (1280.0, 820.0);
+/// Offset applied when cascading a newly created window from the active one.
+const CASCADE_STEP: f32 = 32.0;
 /// Writes wait for a drag or resize to settle.
 const SETTLE: Duration = Duration::from_millis(400);
 
@@ -32,29 +38,93 @@ pub struct Place {
     display: Option<String>,
 }
 
+/// Persistent snapshot of one OS window in `app-windows.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindow {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::mirror::View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct SavedSession {
+    #[serde(default)]
+    windows: Vec<SavedWindow>,
+}
+
 thread_local! {
-    /// The place now, as last seen; written to disk once it settles.
+    /// Primary window's place now, as last seen; written to `window.json` once it settles.
     static NOW: RefCell<Option<Place>> = RefCell::new(load());
+    /// Live multi-window session entries mirrored to `app-windows.json`.
+    static SESSION: RefCell<Vec<SavedWindow>> = const { RefCell::new(Vec::new()) };
+    /// Monotonic counter for generating new window slot ids (`w2`, `w3`, ...).
+    static SLOT_SEQ: Cell<u64> = const { Cell::new(1) };
 }
 
 fn path() -> PathBuf {
     crate::mods::app_dir().join("window.json")
 }
 
+fn session_path() -> PathBuf {
+    crate::mods::app_dir().join("app-windows.json")
+}
+
 fn load() -> Option<Place> {
     std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn load_session_from(session_file: &Path, legacy_window_file: &Path, legacy_view_file: &Path, legacy_layout: Option<String>) -> Vec<SavedWindow> {
+    if let Ok(text) = std::fs::read_to_string(session_file)
+        && let Ok(session) = serde_json::from_str::<SavedSession>(&text)
+        && !session.windows.is_empty()
+    {
+        return session.windows;
+    }
+    let place = std::fs::read_to_string(legacy_window_file).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let view = std::fs::read_to_string(legacy_view_file).ok().and_then(|s| serde_json::from_str(&s).ok());
+    vec![SavedWindow { id: "main".into(), place, view, layout: legacy_layout }]
+}
+
+/// Loads the saved multi-window session from `app-windows.json`, falling back
+/// to legacy `window.json` + `view.json` when no multi-window file exists yet.
+pub fn load_session() -> Vec<SavedWindow> {
+    let dir = crate::mods::app_dir();
+    let legacy_layout = crate::mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned));
+    let windows = load_session_from(&session_path(), &dir.join("window.json"), &dir.join("view.json"), legacy_layout);
+    SESSION.with_borrow_mut(|slot| *slot = windows.clone());
+    windows
+}
+
+/// Allocates a unique persistent slot id for a newly opened OS window.
+pub fn next_slot_id() -> String {
+    SESSION.with_borrow(|windows| loop {
+        let next = SLOT_SEQ.with(|seq| {
+            let v = seq.get() + 1;
+            seq.set(v);
+            v
+        });
+        let candidate = format!("w{next}");
+        if !windows.iter().any(|w| w.id == candidate) {
+            return candidate;
+        }
+    })
 }
 
 fn uuid(d: &dyn gpui::PlatformDisplay) -> Option<String> {
     d.uuid().ok().map(|u| u.to_string())
 }
 
-/// How to open the window: last time's place if its display is still there and
-/// the window's corner is on it, else last time's size centered; maximized or
-/// full screen as it was. Linux: always centered (Wayland doesn't let a window
-/// place itself, and X11 window managers shift it by their frame each time).
-pub fn initial(cx: &App) -> (WindowBounds, Option<DisplayId>) {
-    let Some(p) = NOW.with(|n| n.borrow().clone()) else {
+/// How to open a window given an optional saved `Place`: last time's place if
+/// its display is still there and the window's corner is on it, else last
+/// time's size centered; maximized or full screen as it was. Linux: always
+/// centered (Wayland doesn't let a window place itself, and X11 window managers
+/// shift it by their frame each time).
+pub fn bounds_for(place: Option<&Place>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let Some(p) = place else {
         return (WindowBounds::Windowed(Bounds::centered(None, size(px(FIRST.0), px(FIRST.1)), cx)), None);
     };
     let [x, y, w, h] = p.bounds;
@@ -73,23 +143,79 @@ pub fn initial(cx: &App) -> (WindowBounds, Option<DisplayId>) {
     (wb, display.map(|d| d.id()))
 }
 
-/// Notes where the window is now; the place to write if it changed.
-fn note(window: &Window, cx: &App) -> Option<Place> {
+/// Computes bounds for a newly created OS window cascaded from `window`.
+pub fn cascade_from(window: &Window, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    cascade_step(window, 1, cx)
+}
+
+/// Computes bounds for the `step`-th cascaded OS window relative to `window` so
+/// multiple windows opened together (such as per-space startup windows) do not
+/// stack on the exact same pixel origin.
+pub fn cascade_step(window: &Window, step: usize, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let display = window.display(cx);
+    let display_id = display.as_ref().map(|d| d.id());
+    let Some(current) = capture_place(window, cx, None) else {
+        return (WindowBounds::Windowed(Bounds::centered(display_id, size(px(FIRST.0), px(FIRST.1)), cx)), display_id);
+    };
+    let [x, y, w, h] = current.bounds;
+    let (w, h) = (w.max(480.0), h.max(320.0));
+    if cfg!(target_os = "linux") {
+        return (WindowBounds::Windowed(Bounds::centered(display_id, size(px(w), px(h)), cx)), display_id);
+    }
+    let offset = CASCADE_STEP * (step.max(1) as f32);
+    let shifted = point(px(x + offset), px(y + offset));
+    let bounds = match &display {
+        Some(d) => {
+            let db = d.bounds();
+            let fits_x = shifted.x + px(120.0) <= db.origin.x + db.size.width;
+            let fits_y = shifted.y + px(120.0) <= db.origin.y + db.size.height;
+            if db.contains(&shifted) && fits_x && fits_y {
+                let max_w = (f32::from(db.origin.x + db.size.width - shifted.x)).max(480.0);
+                let max_h = (f32::from(db.origin.y + db.size.height - shifted.y)).max(320.0);
+                Bounds::new(shifted, size(px(w.min(max_w)), px(h.min(max_h))))
+            } else {
+                // Wrap back near the top-left of the same display if cascading reaches the edge.
+                let wrap_step = ((step.saturating_sub(1)) % 8) as f32 * CASCADE_STEP;
+                let origin = point(db.origin.x + px(48.0 + wrap_step), db.origin.y + px(48.0 + wrap_step));
+                if db.contains(&origin) {
+                    let max_w = (f32::from(db.origin.x + db.size.width - origin.x) - 16.0).max(480.0);
+                    let max_h = (f32::from(db.origin.y + db.size.height - origin.y) - 16.0).max(320.0);
+                    Bounds::new(origin, size(px(w.min(max_w)), px(h.min(max_h))))
+                } else {
+                    Bounds::centered(Some(d.id()), size(px(w), px(h)), cx)
+                }
+            }
+        }
+        None => Bounds::new(shifted, size(px(w), px(h))),
+    };
+    (WindowBounds::Windowed(bounds), display_id)
+}
+
+/// Captures the current window bounds/state, keeping the previous windowed rect
+/// when maximized or fullscreen (e.g. X11 reports the maximized geometry).
+pub fn capture_place(window: &Window, cx: &App, previous: Option<&Place>) -> Option<Place> {
     let (state, b): (State, Bounds<Pixels>) = match window.inner_window_bounds() {
         WindowBounds::Windowed(b) => (State::Windowed, b),
         WindowBounds::Maximized(b) => (State::Maximized, b),
         WindowBounds::Fullscreen(b) => (State::Fullscreen, b),
     };
+    if b.size.width <= px(0.0) {
+        return None;
+    }
     let display = window.display(cx).and_then(|d| uuid(d.as_ref()));
+    let bounds = match (state, previous) {
+        (State::Windowed, _) | (_, None) => [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)],
+        (_, Some(prev)) => prev.bounds,
+    };
+    Some(Place { state, bounds, display })
+}
+
+/// Notes where the primary window is now; the place to write if it changed.
+fn note(window: &Window, cx: &App) -> Option<Place> {
     NOW.with(|n| {
         let mut n = n.borrow_mut();
-        // Maximized on X11 reports the maximized size: keep the windowed one.
-        let bounds = match (state, n.as_ref()) {
-            (State::Windowed, _) | (_, None) => [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)],
-            (_, Some(prev)) => prev.bounds,
-        };
-        let place = Place { state, bounds, display };
-        if n.as_ref() == Some(&place) || b.size.width <= px(0.0) {
+        let place = capture_place(window, cx, n.as_ref())?;
+        if n.as_ref() == Some(&place) {
             return None;
         }
         *n = Some(place.clone());
@@ -103,21 +229,160 @@ fn write(p: &Place) {
     }
 }
 
-/// After the window moved or resized: written once it settles (the task
-/// replaces the last one, which cancels it).
-pub fn changed(window: &Window, cx: &App) -> Option<Task<()>> {
-    let p = note(window, cx)?;
+fn write_session_to(file: &Path, windows: &[SavedWindow]) {
+    if windows.is_empty() {
+        return;
+    }
+    let session = SavedSession { windows: windows.to_vec() };
+    if let Ok(s) = serde_json::to_string_pretty(&session) {
+        let _ = crate::persist::write_atomic(file, s + "\n");
+    }
+}
+
+fn write_session_now(windows: &[SavedWindow]) {
+    write_session_to(&session_path(), windows);
+}
+
+/// Registers or updates a live OS window in the multi-window session and writes it now.
+pub fn register_window(entry: SavedWindow) {
+    let snapshot = SESSION.with_borrow_mut(|windows| {
+        if let Some(existing) = windows.iter_mut().find(|w| w.id == entry.id) {
+            *existing = entry;
+        } else {
+            windows.push(entry);
+        }
+        windows.clone()
+    });
+    write_session_now(&snapshot);
+}
+
+/// Updates a window's saved view and layout in `app-windows.json`.
+pub fn update_window(slot_id: &str, view: Option<crate::mirror::View>, layout: Option<String>) {
+    let snapshot = SESSION.with_borrow_mut(|windows| {
+        let entry = if let Some(existing) = windows.iter_mut().find(|w| w.id == slot_id) {
+            existing
+        } else {
+            windows.push(SavedWindow { id: slot_id.to_owned(), place: None, view: None, layout: None });
+            windows.last_mut().unwrap()
+        };
+        let mut changed = false;
+        if view.is_some() && entry.view != view {
+            entry.view = view;
+            changed = true;
+        }
+        if layout.is_some() && entry.layout != layout {
+            entry.layout = layout;
+            changed = true;
+        }
+        changed.then(|| windows.clone())
+    });
+    if let Some(snapshot) = snapshot {
+        write_session_now(&snapshot);
+    }
+}
+
+/// Removes an explicitly closed OS window from `app-windows.json` so the next launch does not reopen it.
+pub fn remove_window(slot_id: &str) {
+    let snapshot = SESSION.with_borrow_mut(|windows| {
+        let before = windows.len();
+        windows.retain(|w| w.id != slot_id);
+        (windows.len() != before).then(|| windows.clone())
+    });
+    if let Some(snapshot) = snapshot {
+        write_session_now(&snapshot);
+    }
+}
+
+/// Writes the full list of live windows at app quit so every open window is restored next launch.
+pub fn save_session(entries: Vec<SavedWindow>) {
+    if entries.is_empty() {
+        return;
+    }
+    SESSION.with_borrow_mut(|windows| *windows = entries.clone());
+    write_session_now(&entries);
+}
+
+/// After a window moved or resized: debounced persistence for `app-windows.json`
+/// (and `window.json` for the primary window).
+pub fn changed_for(slot_id: &str, primary: bool, window: &Window, cx: &App) -> Option<Task<()>> {
+    let legacy = if primary { note(window, cx) } else { None };
+    let session = SESSION.with_borrow_mut(|windows| {
+        let entry = if let Some(existing) = windows.iter_mut().find(|w| w.id == slot_id) {
+            existing
+        } else {
+            windows.push(SavedWindow { id: slot_id.to_owned(), place: None, view: None, layout: None });
+            windows.last_mut().unwrap()
+        };
+        let place = capture_place(window, cx, entry.place.as_ref())?;
+        if entry.place.as_ref() == Some(&place) {
+            return None;
+        }
+        entry.place = Some(place);
+        Some(windows.clone())
+    });
+    if legacy.is_none() && session.is_none() {
+        return None;
+    }
     let ex = cx.background_executor().clone();
     Some(cx.background_executor().spawn(async move {
         ex.timer(SETTLE).await;
-        write(&p);
+        if let Some(p) = legacy {
+            write(&p);
+        }
+        if let Some(windows) = session {
+            write_session_now(&windows);
+        }
     }))
 }
 
-/// Writes it now (the window is closing).
+/// Writes primary window place now (when closing or quitting).
 pub fn save(window: &Window, cx: &App) {
     note(window, cx);
     if let Some(p) = NOW.with(|n| n.borrow().clone()) {
         write(&p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Model, Tab};
+
+    #[test]
+    fn session_round_trip_and_legacy_fallback() {
+        let dir = crate::test_tmp().join(format!("herdr-place-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_file = dir.join("app-windows.json");
+        let legacy_win = dir.join("window.json");
+        let legacy_view = dir.join("view.json");
+
+        // Legacy fallback when app-windows.json does not exist yet.
+        let p1 = Place { state: State::Windowed, bounds: [100.0, 120.0, 1100.0, 760.0], display: None };
+        std::fs::write(&legacy_win, serde_json::to_string_pretty(&p1).unwrap()).unwrap();
+        let mut m = Model::default();
+        m.add_space("s1", "work", "/work", Tab::new("t1", "main", "p1", "term1"));
+        let v1 = crate::mirror::View::capture(&m);
+        std::fs::write(&legacy_view, serde_json::to_string_pretty(&v1).unwrap()).unwrap();
+
+        let fallback = load_session_from(&session_file, &legacy_win, &legacy_view, Some("main".into()));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "main");
+        assert_eq!(fallback[0].place, Some(p1.clone()));
+        assert_eq!(fallback[0].view, Some(v1.clone()));
+        assert_eq!(fallback[0].layout.as_deref(), Some("main"));
+
+        // Multi-window session file takes precedence over legacy files.
+        let p2 = Place { state: State::Windowed, bounds: [132.0, 152.0, 1100.0, 760.0], display: None };
+        let v2 = v1.clone().with_active("s2".into());
+        let saved = vec![
+            SavedWindow { id: "main".into(), place: Some(p1), view: Some(v1), layout: Some("main".into()) },
+            SavedWindow { id: "w2".into(), place: Some(p2), view: Some(v2), layout: Some("terminals".into()) },
+        ];
+        write_session_to(&session_file, &saved);
+        let reloaded = load_session_from(&session_file, &legacy_win, &legacy_view, Some("main".into()));
+        assert_eq!(reloaded, saved);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

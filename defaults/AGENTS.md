@@ -88,7 +88,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `icons/` | the shipped program icons | written by Herdr (put your own elsewhere) |
 | `frame/` | the app's own screens (welcome, ...) | rewritten by Herdr on every start: don't edit, it won't stick |
 | `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Herdr |
-| `shared.json`, `data/`, `seen.json`, `installed.json`, `window.json`, `windows.json` | mod state, bookkeeping, where the window was (size, maximized), mods' windows (spots, kept ones) | written by Herdr |
+| `shared.json`, `data/`, `seen.json`, `installed.json`, `window.json`, `app-windows.json`, `windows.json` | mod state, bookkeeping, where the window(s) were (bounds, active space/view, layout), mods' floating windows (spots, kept ones) | written by Herdr |
 
 Shared state is saved atomically in the background, with the latest change winning.
 If `shared.json` is invalid, Herdr logs a warning and keeps it as
@@ -780,7 +780,7 @@ The main ones:
   each space's `machine`, null here. Without folder, its terminals start in
   the focused terminal's folder when that terminal is on the same machine,
   else in that machine's home),
-  `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Herdr's name again),
+  `space.close {id?, confirmed?}`, `space.reopen {index?, name?, window?, focus?}` (reopens a recently closed space with its tabs, splits, mod panes and last live folders; `index` is 1-based, default 1; `window: true` opens it in a new OS window; `recentSpaces()` lists them), `space.rename {id?, name}` ("": Herdr's name again),
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
@@ -910,7 +910,7 @@ The main ones:
   or replaced and a different core answers there, its sidebar offers Connect:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
-- Window: `window.minimize`, `window.maximize` (or back), `window.close`.
+- Window: `window.new {space?, layout?}`, `window.minimize`, `window.maximize` (or back), `window.close`.
 - macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
 
 When the user runs a command without a required name (a key, a click), Herdr
@@ -922,9 +922,12 @@ From a shell:
 ```sh
 herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "look at the login bug"
 herdr-app do pane.split:right
-herdr-app ls          # spaces, their tabs and terminals (sub-agents under their parent)
-herdr-app status      # what's on screen: layout, focus, overlays, zoom, errors from files and mods
-herdr-app commands    # every command and its arguments
+herdr-app do window.new --space s1   # open a new OS window showing space s1
+herdr-app windows                    # list open OS windows with their id, space and layout
+herdr-app --window 2 status          # target a specific window (default: active window)
+herdr-app ls                         # spaces, their tabs and terminals (sub-agents under their parent)
+herdr-app status                     # what's on screen: layout, focus, overlays, zoom, errors from files and mods
+herdr-app commands                   # every command and its arguments
 ```
 
 `herdr-app do` prints what the command made (`{ "space", "tab",
@@ -1061,6 +1064,8 @@ What's about the user, never a look:
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and
   drags to move through it.
+- `space_per_window`: open each space in its own OS window by default
+  (default `true`). Set `false` to switch spaces inside a single window.
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
   sent (on when absent; Settings → Privacy shows each report word for
   word, and `telemetry()` in mods). Once a day the app sends counts:

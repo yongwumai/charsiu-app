@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { closeOverlay, exec, keys, machines, openOverlay, panes, props, recentSpaces, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 
 export function formatShortcut(keys, mac) {
@@ -61,6 +61,10 @@ export class SidebarMenu {
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
+    if (options.menu === "recent") {
+      this.scroll = ScrollHandle.new();
+      return;
+    }
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
       cx.spawn(async cx => {
@@ -108,6 +112,33 @@ export class SidebarMenu {
     ];
   }
 
+  recentItems() {
+    const close = () => closeOverlay(props().overlay);
+    const list = recentSpaces();
+    if (!list.length) {
+      return [{ label: "No recently closed spaces", icon: "clock", disabled: true, action: () => close() }];
+    }
+    return list.map((r) => {
+      const tabs = r.tabs || 1;
+      const count = `${tabs}t · ${r.panes || 1}p`;
+      const hint = r.machine ? `${r.machine} · ${count}` : count;
+      return {
+        label: r.display_name || r.name || r.folder || "Space",
+        icon: r.machine ? "server" : "clock",
+        hint,
+        tooltip: r.folder || undefined,
+        action: () => {
+          close();
+          run("space.reopen", { index: r.index });
+        },
+        newWindow: () => {
+          close();
+          run("space.reopen", { index: r.index, window: true });
+        },
+      };
+    });
+  }
+
   spaceItems() {
     const { space: id } = this.options;
     const command = (label, icon, name) => ({ label, icon, hint: formatShortcut(keys().find(b => b.section === "global"
@@ -122,6 +153,7 @@ export class SidebarMenu {
         props: { space: id, action } });
     } });
     return [
+      { label: "Open in new window", icon: "monitor", action: () => { closeOverlay(props().overlay); run("window.new", { space: id }); } },
       command("Rename", "square-pen", "space.rename"),
       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
@@ -137,7 +169,9 @@ export class SidebarMenu {
   }
 
   render(t) {
-    const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
+    const menu = this.options.menu === "space" ? this.spaceItems()
+      : this.options.menu === "recent" ? this.recentItems()
+      : this.machines();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
@@ -155,6 +189,7 @@ export class SidebarMenu {
             : (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
         } else if (e.key === "enter") {
           if (this.colors && this.colorAt >= 0) this.chooseColor(PALETTE[this.colorAt][0]);
+          else if (e.modifiers?.shift && menu[this.at]?.newWindow) menu[this.at].newWindow();
           else menu[this.at]?.action();
         } else return;
         cx.stop_propagation();
@@ -163,15 +198,28 @@ export class SidebarMenu {
       .children(menu.flatMap((item, i) => {
         const color = item.label === "Color";
         const row = h_flex().id(`menu-item-${i}`).h(31).px(8).gap(9).rounded(7).items_center().flex_none()
-          .text_color(t.foreground).when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+          .text_color(item.disabled ? t.dim : t.foreground).when(!item.disabled && i === this.at, el => el.bg(t.selected))
+          .when(!item.disabled, el => el.hover(s => s.bg(t.hover)).cursor_pointer())
+          .when(Boolean(item.tooltip), el => el.tooltip(item.tooltip))
           .on_click((_e, cx) => {
             this.at = i;
             item.action();
             cx.notify();
           })
           .child(icon(item.icon, 14).text_color(t.muted))
-          .child(div().flex_1().truncate().child(item.label))
+          .child(div().flex_1().min_w(0).truncate().child(item.label))
           .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint)))
+          .when(Boolean(item.newWindow), el => el.child(
+            h_flex().id(`menu-item-win-${i}`).size(22).flex_none().items_center().justify_center().rounded(5)
+              .text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
+              .tooltip("Reopen in new window")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                item.newWindow();
+              })
+              .child(icon("monitor", 12)),
+          ))
           .when(item.checked, el => el.child(icon("check", 14)))
           .when(color, el => el.child(icon(`chevron-${this.colors ? "down" : "right"}`, 11).text_color(t.dim)));
         if (item.separated) return [v_flex().flex_none().child(div().mx(7).my(4).h(1).bg(t.border)).child(row)];

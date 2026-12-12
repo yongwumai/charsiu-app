@@ -147,6 +147,8 @@ export interface SpaceInfo {
   branch: string | null;
   /** The shown space. */
   active: boolean;
+  /** Whether any open OS window is currently displaying this space. */
+  window_open?: boolean;
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];
@@ -158,6 +160,30 @@ export function machines(): { name: string | null; layout: "loading" | "ready" |
 
 /** Spaces in order. Mods re-render when they change. */
 export function spaces(): SpaceInfo[];
+
+export interface RecentSpaceInfo {
+  /** 1-based position (1 = most recently closed); pass to `space.reopen { index }`. */
+  index: number;
+  /** Explicit space name if named, else empty string. */
+  name: string;
+  /** Human-readable display name (explicit name, else repo/folder name). */
+  display_name: string;
+  /** First live folder captured when the space was closed. */
+  folder: string;
+  /** Remote machine name, or null for this computer. */
+  machine: string | null;
+  /** Epoch milliseconds when closed, or null for legacy entries. */
+  closed_at: number | null;
+  /** Number of tabs captured in the snapshot (0 for legacy entries). */
+  tabs: number;
+  /** Total panes across all captured tabs. */
+  panes: number;
+  /** Captured tab names in order (empty string for unnamed tabs). */
+  tab_names: string[];
+}
+
+/** Recently closed spaces, newest first (up to 20). Mods re-render when they change. */
+export function recentSpaces(): RecentSpaceInfo[];
 
 /** How a terminal shows, from the app's program table (programs.json): the agent's own
  *  report, else the program it runs. Draw `icon` with `svg(icon)` in a color when `tint`

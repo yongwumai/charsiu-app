@@ -236,7 +236,8 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
-    const enabled = shared("workspace.panels") ?? ["files", "changes"];
+    const sidebarHasFiles = Boolean(findNode(root, "sidebar-files"));
+    const enabled = (shared("workspace.panels") ?? ["files", "changes"]).filter(p => !(sidebarHasFiles && p === "files"));
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;

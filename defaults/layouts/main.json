@@ -250,16 +250,17 @@
           },
           "children": [
             {
-              "id": "spaces",
+              "id": "sidebar-files",
               "type": "block",
               "size": {
                 "weight": 1
               },
               "min": 90,
               "content": {
-                "mod": "sheet-side",
+                "mod": "files",
                 "props": {
-                  "part": "spaces"
+                  "bare": true,
+                  "sidebar": true
                 }
               }
             },

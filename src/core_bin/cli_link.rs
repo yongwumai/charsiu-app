@@ -3,12 +3,12 @@
 use std::io;
 use std::path::Path;
 
-fn herdr_bundle(exe: &Path) -> bool {
-    exe.is_absolute() && exe.ends_with("Herdr.app/Contents/MacOS/Herdr")
+fn merdr_bundle(exe: &Path) -> bool {
+    exe.is_absolute() && exe.ends_with("Merdr.app/Contents/MacOS/Merdr")
 }
 
 fn installed_bundle(exe: &Path) -> bool {
-    herdr_bundle(exe)
+    merdr_bundle(exe)
         && !exe.starts_with("/Volumes")
         && !exe.components().any(|c| c.as_os_str() == "AppTranslocation" || c.as_os_str() == "target")
 }
@@ -17,7 +17,8 @@ pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
     if !installed_bundle(exe) {
         return Ok(());
     }
-    let link = home.join(".local/bin/herdr-app");
+    // 独立写入 ~/.local/bin/merdr，避免覆盖上游 Herdr.app 的 ~/.local/bin/herdr-app。
+    let link = home.join(".local/bin/merdr");
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = std::fs::read_link(&link)?;
@@ -25,7 +26,7 @@ pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
                 return Ok(());
             }
             let resolved = if target.is_absolute() { target } else { link.parent().unwrap().join(target) };
-            if !herdr_bundle(&resolved) {
+            if !merdr_bundle(&resolved) {
                 return Ok(());
             }
             std::fs::remove_file(&link)?;
@@ -45,29 +46,34 @@ mod tests {
 
     #[test]
     fn repairs_only_our_cli_link() {
-        let home = std::env::temp_dir().join(format!("herdr-cli-link-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("merdr-cli-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        let exe = home.join("Applications/Herdr.app/Contents/MacOS/Herdr");
-        let link = home.join(".local/bin/herdr-app");
+        let exe = home.join("Applications/Merdr.app/Contents/MacOS/Merdr");
+        let link = home.join(".local/bin/merdr");
+        let herdr_link = home.join(".local/bin/herdr-app");
+        std::fs::create_dir_all(herdr_link.parent().unwrap()).unwrap();
+        std::fs::write(&herdr_link, "upstream herdr cli").unwrap();
+
         ensure(&home, &exe).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
+        assert_eq!(std::fs::read_to_string(&herdr_link).unwrap(), "upstream herdr cli");
         // Running it again leaves the same link alone.
         ensure(&home, &exe).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
 
         for old in [
-            home.join("old/Herdr.app/Contents/MacOS/Herdr"),
-            "../../Applications/Herdr.app/Contents/MacOS/Herdr".into(),
-            "/Volumes/Herdr/Herdr.app/Contents/MacOS/Herdr".into(),
-            "/private/var/folders/AppTranslocation/old/d/Herdr.app/Contents/MacOS/Herdr".into(),
+            home.join("old/Merdr.app/Contents/MacOS/Merdr"),
+            "../../Applications/Merdr.app/Contents/MacOS/Merdr".into(),
+            "/Volumes/Merdr/Merdr.app/Contents/MacOS/Merdr".into(),
+            "/private/var/folders/AppTranslocation/old/d/Merdr.app/Contents/MacOS/Merdr".into(),
         ] {
             std::fs::remove_file(&link).unwrap();
             symlink(old, &link).unwrap();
             ensure(&home, &exe).unwrap();
             assert_eq!(std::fs::read_link(&link).unwrap(), exe);
         }
-        let old = home.join("previous/Herdr.app/Contents/MacOS/Herdr");
+        let old = home.join("previous/Merdr.app/Contents/MacOS/Merdr");
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         std::fs::write(&old, "previous executable").unwrap();
         std::fs::remove_file(&link).unwrap();
@@ -88,11 +94,12 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
 
         for skipped in [
-            "/Volumes/Herdr/Herdr.app/Contents/MacOS/Herdr",
-            "/private/var/folders/AppTranslocation/random/d/Herdr.app/Contents/MacOS/Herdr",
-            "/work/target/debug/Herdr.app/Contents/MacOS/Herdr",
+            "/Volumes/Merdr/Merdr.app/Contents/MacOS/Merdr",
+            "/private/var/folders/AppTranslocation/random/d/Merdr.app/Contents/MacOS/Merdr",
+            "/work/target/debug/Merdr.app/Contents/MacOS/Merdr",
             "/work/target/debug/herdr-app",
-            "/Applications/Other.app/Contents/MacOS/Herdr",
+            "/Applications/Herdr.app/Contents/MacOS/Herdr",
+            "/Applications/Other.app/Contents/MacOS/Merdr",
         ] {
             ensure(&home, Path::new(skipped)).unwrap();
             assert!(link.symlink_metadata().is_err(), "{skipped}");

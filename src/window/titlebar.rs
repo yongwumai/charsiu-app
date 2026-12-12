@@ -209,9 +209,16 @@ impl AppWindow {
     pub(super) fn window_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match name {
             "window.close" => {
-                self.drain_documents(window, cx);
-                self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
-                crate::place::save(window, cx);
+                if mods::window_count() > 1 {
+                    self.close_single_window(window, cx);
+                } else {
+                    let entry = self.capture_saved_window(window, cx);
+                    crate::place::save_session(vec![entry]);
+                    crate::place::save(window, cx);
+                    self.drain_documents(true, window, cx);
+                    self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
+                    mods::unregister_window(self.window_id);
+                }
                 window.remove_window();
             }
             "window.minimize" => window.minimize_window(),
